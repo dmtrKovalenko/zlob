@@ -30,7 +30,7 @@ else
     LIBEXT = dll
 endif
 
-.PHONY: all build install uninstall test clean cli install-cli uninstall-cli dev dev-test test-libc test-nolibc-threads format format-check print-clang-format-version help
+.PHONY: all build install uninstall test clean cli install-cli uninstall-cli dev dev-test test-libc test-nolibc-threads format format-check print-clang-format-version rust-bindings rust-bindings-check help
 
 all: build
 
@@ -198,6 +198,13 @@ format-check:
 	$(CLANG_FORMAT) --dry-run --Werror $(C_FORMAT_FILES)
 	cd rust && cargo fmt --all --check
 
+# Regenerate rust/src/ffi.rs from include/zlob.h (needs libclang)
+rust-bindings:
+	cd rust/bindgen && $(CARGO) run --quiet
+
+rust-bindings-check:
+	cd rust/bindgen && $(CARGO) run --quiet -- --check
+
 help:
 	@echo "zlob - faster and more correct glob library, 100% POSIX compatible"
 	@echo ""
@@ -215,6 +222,7 @@ help:
 	@echo "  make dev          - Build all: Zig, C, and Rust"
 	@echo "  make dev-test     - Run all tests: Zig, C, Rust, and libc comparison"
 	@echo "  make format       - Format Zig and C sources (zig fmt + clang-format)"
+	@echo "  make rust-bindings - Regenerate rust/src/ffi.rs after changing include/zlob.h"
 	@echo "  make format-check - Verify Zig and C sources are formatted (no changes)"
 	@echo ""
 	@echo "Variables:"

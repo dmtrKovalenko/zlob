@@ -33,6 +33,9 @@ jobs:
       - name: Check format
         run: make format-check
 
+      - name: Check that the Rust bindings match the header
+        run: make rust-bindings-check
+
       - name: Rust clippy
         working-directory: rust
         run: cargo clippy --all-targets -- -D warnings
