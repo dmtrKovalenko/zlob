@@ -1764,9 +1764,7 @@ mod tests {
         assert_eq!(err, ZlobError::PermissionDenied);
     }
 
-    // Guards against drift between the Rust bitflags and the C header. The
-    // walk/meta constants come from bindgen (real build only).
-    #[cfg(not(docsrs))]
+    // Guards against drift between the Rust bitflags and the C header.
     #[test]
     fn flag_values_match_c_header() {
         assert_eq!(WalkFlags::GITIGNORE.bits(), ffi::ZLOB_WALK_GITIGNORE as u32);
