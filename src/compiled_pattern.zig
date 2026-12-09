@@ -57,8 +57,10 @@ pub inline fn basenameModeFor(raw_pattern: []const u8, flags: ZlobFlags) bool {
 /// literal test without ever scanning for the last `/`: cost is O(name.len)
 /// instead of O(path.len), with a one-byte last-char reject up front.
 pub inline fn endsWithComponent(path: []const u8, name: []const u8) bool {
-    std.debug.assert(name.len > 0);
-    if (path.len < name.len or path.len == 0) return false;
+    // Brace expansion can leave an empty component even when the raw
+    // pattern was nonempty (e.g. "{}"). There is no last byte to compare.
+    if (name.len == 0) return path.len == 0 or isPathSep(path[path.len - 1]);
+    if (path.len < name.len) return false;
     if (path[path.len - 1] != name[name.len - 1]) return false;
     const start = path.len - name.len;
     if (start != 0 and !isPathSep(path[start - 1])) return false;
@@ -629,10 +631,7 @@ pub const CompiledPattern = struct {
             switch (template) {
                 // `*` matches every component, the empty one included.
                 .star_only => return true,
-                .literal => {
-                    if (self.ctx.pattern.len == 0) return getBasenameNormalized(path).len == 0;
-                    return endsWithComponent(path, self.ctx.pattern);
-                },
+                .literal => return endsWithComponent(path, self.ctx.pattern),
                 .star_dot_ext => {
                     return path.len >= suffix.len and
                         pattern_context_mod.eqlBytesInline(path[path.len - suffix.len ..], suffix);
@@ -991,9 +990,7 @@ fn compileImpl(allocator: Allocator, raw_pattern: []const u8, flags: ZlobFlags, 
             var all_literal = true;
             for (expanded, 0..) |exp, i| {
                 alts[i] = CompiledPattern.BasenameMatcher.init(exp, flags);
-                // `.literal` template already excludes wildcards and escapes;
-                // an empty alternative (`{a,}`) can't be tested from the end.
-                if (alts[i].is_extglob or alts[i].ctx.template != .literal or exp.len == 0) all_literal = false;
+                if (alts[i].template != .literal) all_literal = false;
             }
             return CompiledPattern{
                 .allocator = allocator,

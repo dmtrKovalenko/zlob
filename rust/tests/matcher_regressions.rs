@@ -1,6 +1,19 @@
 use zlob::{ZlobFlags, ZlobPattern, zlob_match_paths_indices};
 
 #[test]
+fn empty_brace_expansions_match_only_empty_basenames() {
+    let paths = ["main.tf", "src/main.tf", "", "src/", "src/x", "src/{}"];
+    let flags = ZlobFlags::RECOMMENDED | ZlobFlags::PERIOD | ZlobFlags::MATCH_BASENAME;
+    for pattern in ["{}", "{{}}", "{}{}", "{,}"] {
+        assert_matches(pattern, &paths, flags, &[2, 3]);
+    }
+    assert_matches("{x,}", &paths, flags, &[2, 3, 4]);
+    assert_matches("x{}", &paths, flags, &[4]);
+    assert_matches("{}", &paths, ZlobFlags::MATCH_BASENAME, &[5]);
+    assert_matches("{}", &paths, ZlobFlags::BRACE, &[2]);
+}
+
+#[test]
 fn optimized_bracket_negation_matches_general_fnmatch() {
     let paths = [
         "src/a/foo.rs",
