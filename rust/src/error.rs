@@ -32,9 +32,7 @@ pub enum ZlobError {
     /// `abort_on_error` is set.
     NameTooLong,
 
-    /// An argument could not be passed to the native library, e.g. a path or
-    /// pattern containing an interior NUL byte. Originates in this crate, not
-    /// from a native return code.
+    /// Invalid input such as an interior NUL or a non-UTF-8 glob result.
     InvalidInput,
 }
 
@@ -47,7 +45,7 @@ impl fmt::Display for ZlobError {
             ZlobError::PermissionDenied => write!(f, "permission denied"),
             ZlobError::NameTooLong => write!(f, "path component too long"),
             ZlobError::InvalidInput => {
-                write!(f, "argument contains an interior NUL byte")
+                write!(f, "invalid input or non-UTF-8 glob result")
             }
         }
     }

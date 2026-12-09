@@ -112,10 +112,13 @@ const has_pwd = switch (builtin.os.tag) {
 };
 
 /// Build a path from directory and name components into the provided buffer.
-pub fn buildPathInBuffer(buf: []u8, dir: []const u8, name: []const u8) []const u8 {
+pub fn buildPathInBuffer(buf: []u8, dir: []const u8, name: []const u8) ?[]const u8 {
+    // Leave room for the terminator used by directory opens.
+    if (name.len >= buf.len) return null;
     var len: usize = 0;
 
     if (dir.len > 0 and !mem.eql(u8, dir, ".")) {
+        if (dir.len >= buf.len - name.len - 1) return null;
         @memcpy(buf[0..dir.len], dir);
         len = dir.len;
         buf[len] = '/';

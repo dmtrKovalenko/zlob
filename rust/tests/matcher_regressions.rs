@@ -1,4 +1,26 @@
-use zlob::{ZlobFlags, ZlobPattern, zlob_match_paths_indices};
+use zlob::{
+    ZlobFlags, ZlobPattern, zlob_match_paths, zlob_match_paths_at, zlob_match_paths_indices,
+};
+
+#[test]
+fn nocheck_owns_the_original_pattern_across_all_slice_apis() {
+    let paths = ["dir/main.tf"];
+    let flags = ZlobFlags::BRACE | ZlobFlags::NOCHECK;
+    for pattern in ["./x{}", "*.missing", "{}", ""] {
+        let compiled = ZlobPattern::compile(pattern, flags).unwrap();
+        let results = [
+            zlob_match_paths(pattern, &paths, flags),
+            zlob_match_paths_at("dir", pattern, &paths, flags),
+            compiled.match_paths(&paths, flags),
+            compiled.match_paths_at("dir", &paths, flags),
+        ];
+        drop(compiled);
+        for result in results {
+            let matches = result.unwrap().unwrap();
+            assert_eq!(matches.as_strs(), [pattern]);
+        }
+    }
+}
 
 #[test]
 fn empty_brace_expansions_match_only_empty_basenames() {

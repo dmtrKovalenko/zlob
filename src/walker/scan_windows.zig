@@ -87,6 +87,7 @@ pub const Scanner = if (!supported) struct {} else struct {
             else => return error.ReadFailed,
         }
         if (iosb.Information == 0) return false;
+        if (iosb.Information > self.buf.len) return error.ReadFailed;
         self.index = 0;
         self.end = iosb.Information;
         return true;
@@ -114,17 +115,17 @@ pub const Scanner = if (!supported) struct {} else struct {
         // et al.) have shipped bugs here and the cost is two compares.
         const rec_start = self.index;
         const name_off = @offsetOf(T, "FileName");
-        if (rec_start + name_off > self.end) return error.ReadFailed;
+        if (rec_start % 2 != 0 or self.end - rec_start < name_off) return error.ReadFailed;
         // The official docs guarantee proper alignment but faulty VM /
         // sandboxing layers have been seen to break it; match std and assume
         // only 2-byte alignment.
         const info: *align(2) T = @ptrCast(@alignCast(&self.buf[rec_start]));
-        if (rec_start + name_off + info.FileNameLength > self.end) return error.ReadFailed;
-        if (info.NextEntryOffset != 0) {
-            self.index = rec_start + info.NextEntryOffset;
-        } else {
-            self.index = self.end;
-        }
+        const remaining = self.end - rec_start;
+        const size = if (info.NextEntryOffset == 0) remaining else info.NextEntryOffset;
+        if (size < name_off or size > remaining) return error.ReadFailed;
+        const bytes = info.FileNameLength;
+        if (bytes % 2 != 0 or bytes > size - name_off or bytes / 2 > self.name_buf.len / 3) return error.ReadFailed;
+        self.index = rec_start + size;
 
         const name_w = @as([*]align(2) u16, @ptrCast(&info.FileName))[0 .. info.FileNameLength / 2];
         if (name_w.len == 0) return null;
@@ -186,12 +187,17 @@ pub const Scanner = if (!supported) struct {} else struct {
     }
 };
 
+fn encodeName(buf: []u16, name: []const u8) error{NameTooLong}!usize {
+    if (name.len > buf.len and (std.unicode.calcWtf16LeLen(name) catch return error.NameTooLong) > buf.len) return error.NameTooLong;
+    return std.unicode.wtf8ToWtf16Le(buf, name) catch return error.NameTooLong;
+}
+
 /// Opens a child directory by (single-component) name relative to a parent
 /// directory handle. Never follows reparse points.
 pub fn openChildDir(parent: w.HANDLE, name: []const u8) !w.HANDLE {
     if (!supported) unreachable;
     var name_w: [255]u16 = undefined;
-    const name_w_len = std.unicode.wtf8ToWtf16Le(&name_w, name) catch return error.NameTooLong;
+    const name_w_len = try encodeName(&name_w, name);
 
     var handle: w.HANDLE = undefined;
     var iosb: w.IO_STATUS_BLOCK = undefined;
@@ -244,7 +250,7 @@ pub fn readSmallFileAt(
 ) ?[]u8 {
     if (!supported) unreachable;
     var name_w: [255]u16 = undefined;
-    const name_w_len = std.unicode.wtf8ToWtf16Le(&name_w, name) catch return null;
+    const name_w_len = encodeName(&name_w, name) catch return null;
 
     var handle: w.HANDLE = undefined;
     var iosb: w.IO_STATUS_BLOCK = undefined;

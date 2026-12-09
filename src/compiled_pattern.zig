@@ -88,6 +88,7 @@ pub const PatternSegments = struct {
 pub fn splitPatternByDoublestar(allocator: Allocator, pattern: []const u8, flags: ZlobFlags) !PatternSegments {
     if (!flags.doublestar_recursive or mem.indexOf(u8, pattern, "**") == null) {
         var segments = try allocator.alloc([]const u8, 1);
+        errdefer allocator.free(segments);
         segments[0] = pattern;
 
         var contexts = try allocator.alloc(PatternContext, 1);
@@ -555,6 +556,8 @@ pub const CompiledPattern = struct {
     /// Owned copy of the post-`./`-strip pattern. All borrowed slices below
     /// (suffix prefilter, generic SuffixMatch.suffix, segments) point into here.
     pattern_storage: []const u8,
+    // Only needed if compilation changed the spelling used by NOCHECK.
+    original_pattern: ?[]const u8 = null,
 
     body: Body,
 
@@ -703,6 +706,10 @@ pub const CompiledPattern = struct {
         segments: PatternSegments,
     };
 
+    pub fn original(self: *const CompiledPattern) []const u8 {
+        return self.original_pattern orelse self.pattern_storage;
+    }
+
     /// Compile a glob pattern into a reusable matcher.
     /// Prepares as much information about the pattern as possible out of the processing loop
     pub fn compile(allocator: Allocator, raw_pattern: []const u8, flags: ZlobFlags) !CompiledPattern {
@@ -776,7 +783,7 @@ pub const CompiledPattern = struct {
                 return CompiledPattern{
                     .allocator = undefined,
                     .flags = flags,
-                    .pattern_storage = normalized,
+                    .pattern_storage = raw_pattern,
                     .body = .{ .basename_literal = normalized },
                 };
             }
@@ -784,7 +791,7 @@ pub const CompiledPattern = struct {
             return CompiledPattern{
                 .allocator = undefined,
                 .flags = flags,
-                .pattern_storage = normalized,
+                .pattern_storage = raw_pattern,
                 .body = .{ .literal = normalized },
             };
         }
@@ -798,7 +805,7 @@ pub const CompiledPattern = struct {
                 return CompiledPattern{
                     .allocator = undefined,
                     .flags = flags,
-                    .pattern_storage = stripped,
+                    .pattern_storage = raw_pattern,
                     .body = .{ .single_suffix_fast = suffix_match.SingleSuffixMatcher.init(suffix) },
                 };
             }
@@ -830,6 +837,7 @@ pub const CompiledPattern = struct {
                 self.allocator.free(bb.expanded);
             },
         }
+        if (self.original_pattern) |raw| self.allocator.free(raw);
         self.allocator.free(self.pattern_storage);
         self.* = undefined;
     }
@@ -923,6 +931,15 @@ fn transferSingleAlternative(
 }
 
 fn compileImpl(allocator: Allocator, raw_pattern: []const u8, flags: ZlobFlags, pathname: bool) !CompiledPattern {
+    var compiled = try compileBody(allocator, raw_pattern, flags, pathname);
+    errdefer compiled.deinit();
+    if (!mem.eql(u8, raw_pattern, compiled.pattern_storage)) {
+        compiled.original_pattern = try allocator.dupe(u8, raw_pattern);
+    }
+    return compiled;
+}
+
+fn compileBody(allocator: Allocator, raw_pattern: []const u8, flags: ZlobFlags, pathname: bool) !CompiledPattern {
     // Decided on the caller's text: a leading "./" counts as a separator.
     const basename_mode = basenameModeFor(raw_pattern, flags);
 
@@ -1444,22 +1461,6 @@ fn matchPathsImplWithCollector(
     path_offset: usize,
     flags: ZlobFlags,
 ) !ZlobResults {
-    if (paths.len == 0) {
-        if (flags.nocheck) {
-            var result_paths = try allocator.alloc([]const u8, 1);
-            result_paths[0] = try allocator.dupe(u8, compiled.pattern_storage);
-            return ZlobResults{
-                .source = .{ .paths = .{ .items = result_paths, .owns_strings = true } },
-                .allocator = allocator,
-            };
-        }
-        const empty: [][]const u8 = &[_][]const u8{};
-        return ZlobResults{
-            .source = .{ .paths = .{ .items = empty, .owns_strings = false } },
-            .allocator = allocator,
-        };
-    }
-
     var matches = std.array_list.AlignedManaged([]const u8, null).initCapacity(allocator, paths.len) catch
         std.array_list.AlignedManaged([]const u8, null).init(allocator);
     defer matches.deinit();
@@ -1472,7 +1473,8 @@ fn matchPathsImplWithCollector(
 
     if (matches.items.len == 0 and flags.nocheck) {
         var result_paths = try allocator.alloc([]const u8, 1);
-        result_paths[0] = try allocator.dupe(u8, compiled.pattern_storage);
+        errdefer allocator.free(result_paths);
+        result_paths[0] = try allocator.dupe(u8, compiled.original());
         return ZlobResults{
             .source = .{ .paths = .{ .items = result_paths, .owns_strings = true } },
             .allocator = allocator,

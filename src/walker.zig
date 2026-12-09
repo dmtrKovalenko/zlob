@@ -1878,7 +1878,9 @@ pub const SingleDirIterator = struct {
 
                 // The name follows the header, NUL-terminated in the record.
                 const name_area = self.buffer[base + dirent64.NAME_OFFSET .. base + reclen];
-                const name = name_area[0..direntNameLen(name_area.ptr, name_area.len)];
+                const name_len = direntNameLen(name_area.ptr, name_area.len);
+                if (name_len == name_area.len) continue;
+                const name = name_area[0..name_len];
 
                 // Unified filtering for ".", "..", and hidden files
                 if (shouldSkipEntry(name, self.hidden)) continue;

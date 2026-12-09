@@ -2419,3 +2419,20 @@ test "ZLOB_PARALLEL matches serial on a tree deeper than the depth limit" {
     try testing.expect(serial.len < 5);
     try testing.expect(serial.len > 0);
 }
+
+test "Darwin rejects fields and names outside a directory record" {
+    const darwin = walk.__internal_test_api.darwin;
+    if (comptime darwin.supported) {
+        var buf: [64]u8 align(8) = @splat(0);
+        var scanner = darwin.BulkScanner.init(-1, &buf, .{});
+        scanner.remaining = 1;
+        std.mem.writeInt(u32, buf[0..4], 4, .little);
+        try std.testing.expectError(error.ReadFailed, scanner.next());
+
+        var entries = darwin.DirEntries.init(-1, &buf);
+        entries.len = buf.len;
+        std.mem.writeInt(u16, buf[16..18], 24, .little);
+        std.mem.writeInt(u16, buf[18..20], 8, .little);
+        try std.testing.expectError(error.ReadFailed, entries.next());
+    }
+}

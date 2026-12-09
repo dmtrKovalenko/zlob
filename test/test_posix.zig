@@ -287,9 +287,20 @@ test "ZLOB_DOOFFS - works with ZLOB_APPEND" {
     try testing.expectEqual(0, result2);
     try testing.expect(pzlob.zlo_pathc > first_count);
 
+    const before_literal = pzlob.zlo_pathc;
+    try testing.expectEqual(0, c_lib.zlob("dir1", zlob_flags.ZLOB_DOOFFS | zlob_flags.ZLOB_APPEND | zlob_flags.ZLOB_MARK, null, &pzlob));
+    try testing.expectEqual(before_literal + 1, pzlob.zlo_pathc);
+    try testing.expectEqualStrings("dir1/", std.mem.span(pzlob.zlo_pathv[2 + before_literal]));
+
     // Offset slots still NULL
     try testing.expect(pzlob.zlo_pathv[0] == null);
     try testing.expect(pzlob.zlo_pathv[1] == null);
+}
+
+test "ZLOB_DOOFFS - reject an overflowing result array" {
+    var result: glob.zlob_t = undefined;
+    result.zlo_offs = std.math.maxInt(usize);
+    try testing.expectEqual(zlob_flags.ZLOB_NOSPACE, c_lib.zlob(".", zlob_flags.ZLOB_DOOFFS, null, &result));
 }
 
 // ZLOB_DOOFFS must apply to every result-producing path, not just the ones
