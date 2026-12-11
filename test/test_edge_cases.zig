@@ -17,6 +17,28 @@ const testMatchPathsOnly = test_utils.testMatchPathsOnly;
 const zlobIsomorphicTest = test_utils.zlobIsomorphicTest;
 const TestResult = test_utils.TestResult;
 
+test "filesystem: oversized directory prefixes and path joins are skipped" {
+    const long: [4097]u8 = @splat('x');
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for ([_][]const u8{ long ++ "/?", long ++ "/**/*", long ++ "**", long ++ "/{a,b}/*", "*/" ++ long }) |pattern| {
+        const result = try zlob.match(testing.allocator, io, pattern, .{ .brace = true, .doublestar_recursive = true });
+        try testing.expect(result == null);
+    }
+}
+
+test "suffix: long literals" {
+    const suffix: [65536]u8 = @splat('x');
+    var pattern = try zlob.compilePattern(testing.allocator, "*" ++ suffix, .{});
+    defer pattern.deinit();
+    try testing.expect(!pattern.matches("x", .{}));
+    try testing.expect(pattern.matches(&suffix, .{}));
+}
+
+test "suffix: empty literal" {
+    const empty = zlob.suffix_match.SuffixMatch.new("");
+    try testing.expect(empty.match("x"));
+}
+
 /// Helper to call fnmatch with default options
 fn fnmatchFull(pattern: []const u8, string: []const u8) bool {
     return fnmatch.fnmatch(pattern, string, .{});
@@ -161,6 +183,17 @@ test "matchPaths - pattern ending with slash" {
 
     // Should match directory entries ending with /
     try testing.expectEqual(@as(usize, 2), result.len());
+}
+
+test "deep wildcard traversal can reach an existing file without recursive stack growth" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const dots: [400][2]u8 = @splat("./".*);
+    const pattern = "sr?/" ++ std.mem.asBytes(&dots) ++ "fnmatch.zig";
+    var result = std.mem.zeroes(zlob.zlob_t);
+    defer c_lib.zlobfree(&result);
+    try testing.expectEqual(0, c_lib.zlob(pattern, 0, null, &result));
+    try testing.expectEqual(@as(usize, 1), result.zlo_pathc);
+    try testing.expectEqualStrings("src/" ++ std.mem.asBytes(&dots) ++ "fnmatch.zig", std.mem.span(result.zlo_pathv[0]));
 }
 
 test "wildcard pattern with more components than the inline budget" {

@@ -32,6 +32,7 @@ pub const IgnoreRules = ignore_rules_mod.IgnoreRules;
 /// Sorting hook for `test/test_walk.zig`.
 pub const __internal_test_api = if (builtin.is_test) struct {
     pub const sortPathsParallel = sorting.sortPathsParallel;
+    pub const darwin = @import("scan_darwin.zig");
     /// Start every walk as if `worker.IoProbe` had already lifted the macOS
     /// helper limit.
     pub var force_blocked: bool = false;

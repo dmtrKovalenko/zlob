@@ -458,6 +458,21 @@ fn matchExtglob(pattern: []const u8, string: []const u8) bool {
     return fnmatch.fnmatch(pattern, string, extglob_flags);
 }
 
+test "fnmatch extglob - long repetitions use bounded stack space" {
+    const long: [131072]u8 = @splat('a');
+    try testing.expect(matchExtglob("+(a)", &long));
+    try testing.expect(matchExtglob("a*(aa|a)b", long ++ "b"));
+    try testing.expect(!matchExtglob("+(a|aa)b", &long));
+    try testing.expect(matchExtglob("+(|a)", ""));
+    try testing.expect(matchExtglob("+(a*)b", "aaab"));
+}
+
+test "fnmatch extglob - bound chains of groups" {
+    const groups: [1024][3]u8 = @splat("@()".*);
+    try testing.expect(matchExtglob(std.mem.asBytes(&groups)[0 .. 3 * 64], ""));
+    try testing.expect(!matchExtglob(std.mem.asBytes(&groups), ""));
+}
+
 test "fnmatch extglob - @() matches exactly one alternative" {
     try testing.expect(matchExtglob("@(foo|bar)", "foo"));
     try testing.expect(matchExtglob("@(foo|bar)", "bar"));

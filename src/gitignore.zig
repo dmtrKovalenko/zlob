@@ -27,7 +27,7 @@ pub const Pattern = struct {
     /// For simple suffix patterns like *.rs
     suffix: ?[]const u8,
     /// Pre-computed suffix length for fast comparison
-    suffix_len: u8,
+    suffix_len: usize,
     /// Pre-computed u32 of suffix for SIMD-style matching (suffixes <= 4 bytes)
     suffix_u32: u32,
     /// Little-endian packing of suffixes of 5..8 bytes: comparing it against
@@ -35,7 +35,7 @@ pub const Pattern = struct {
     /// a memcmp (`.mod.c`, `.patch`, `.dt.yaml`-style suffixes).
     suffix_u64: u64,
     /// Index in original pattern list (for negation ordering)
-    index: u16,
+    index: usize,
     /// Pre-split components for anchored or recursive wildcard matching.
     /// Empty for basename-only wildcard patterns.
     segments: [][]const u8 = &.{},
@@ -147,7 +147,7 @@ pub const LastByteFilter = struct {
 const PatternMatch = struct {
     negated: bool,
     dir_only: bool,
-    index: u16,
+    index: usize,
 };
 
 /// Gitignore pattern set with optimized matching
@@ -198,7 +198,7 @@ pub const GitIgnore = struct {
     /// Whether any negation pattern exists (enables early termination)
     has_negations: bool,
     /// Index of first negation pattern (for early termination)
-    first_negation_index: u16,
+    first_negation_index: usize,
     /// True when no patterns were parsed (empty/comment-only .gitignore)
     is_empty: bool,
     /// True when wildcard matching needs the caller's path pre-split. The field
@@ -219,10 +219,7 @@ pub const GitIgnore = struct {
             if (err == error.StreamTooLong) return null;
             return err;
         };
-        errdefer allocator.free(content);
-        const sources = try allocator.alloc([]const u8, 1);
-        sources[0] = content;
-        return try parseOwnedMulti(allocator, sources);
+        return try parseOwned(allocator, content);
     }
 
     /// Load and parse `.gitignore` from a specific directory.
@@ -239,10 +236,16 @@ pub const GitIgnore = struct {
             if (err == error.FileNotFound or err == error.StreamTooLong) return null;
             return err;
         };
-        errdefer allocator.free(content);
-        const sources = try allocator.alloc([]const u8, 1);
+        return try parseOwned(allocator, content);
+    }
+
+    fn parseOwned(allocator: Allocator, content: []const u8) !Self {
+        const sources = allocator.alloc([]const u8, 1) catch |err| {
+            allocator.free(content);
+            return err;
+        };
         sources[0] = content;
-        return try parseOwnedMulti(allocator, sources);
+        return parseOwnedMulti(allocator, sources);
     }
 
     /// Check if a pattern text contains any glob wildcards (SIMD-accelerated)
@@ -377,8 +380,8 @@ pub const GitIgnore = struct {
         defer suffix_list.deinit();
 
         var has_negations = false;
-        var first_negation_index: u16 = std.math.maxInt(u16);
-        var index: u16 = 0;
+        var first_negation_index: usize = std.math.maxInt(usize);
+        var index: usize = 0;
 
         for (sources) |doc| {
             const bom = "\xef\xbb\xbf";
@@ -639,11 +642,11 @@ pub const GitIgnore = struct {
     }
 
     /// Parse a single line - returns pattern with text as slice into line
-    fn parseLine(line: []const u8, index: u16) ?Pattern {
+    fn parseLine(line: []const u8, index: usize) ?Pattern {
         return parseLineWithSyntax(line, index, .git);
     }
 
-    fn parseLineWithSyntax(line: []const u8, index: u16, document_syntax: Syntax) ?Pattern {
+    fn parseLineWithSyntax(line: []const u8, index: usize, document_syntax: Syntax) ?Pattern {
         var text = line;
 
         if (text.len == 0 or text[0] == '#') {
@@ -710,6 +713,7 @@ pub const GitIgnore = struct {
         if (text[0] == '/') {
             anchored = true;
             text = text[1..];
+            if (text.len == 0) return null;
         } else {
             for (text) |ch| {
                 if (ch == '/') {
@@ -731,11 +735,11 @@ pub const GitIgnore = struct {
         const has_slash = glob.indexOfCharSIMD(text, '/') != null;
 
         // Pre-compute suffix values for fast matching
-        var suffix_len: u8 = 0;
+        var suffix_len: usize = 0;
         var suffix_u32: u32 = 0;
         var suffix_u64: u64 = 0;
         if (suffix) |s| {
-            suffix_len = @intCast(s.len);
+            suffix_len = s.len;
             if (s.len <= 4) {
                 @memcpy(@as([*]u8, @ptrCast(&suffix_u32))[0..s.len], s);
             }
@@ -877,7 +881,7 @@ pub const GitIgnore = struct {
         // pattern order, but avoid scanning literal/suffix patterns that
         // cannot match this basename.
         var ignored: ?bool = null;
-        var best_index: u16 = 0;
+        var best_index: usize = 0;
 
         const len_ok = self.litLenOk(basename);
         if (is_dir and len_ok and self.literal_dirs_last.mayContain(basename)) {
@@ -949,7 +953,7 @@ pub const GitIgnore = struct {
         return self.checkInode(normalized_path, basename, is_dir);
     }
 
-    inline fn recordMatch(best_index: *u16, ignored: *?bool, index: u16, negated: bool) void {
+    inline fn recordMatch(best_index: *usize, ignored: *?bool, index: usize, negated: bool) void {
         if (ignored.* == null or index >= best_index.*) {
             best_index.* = index;
             ignored.* = !negated;
@@ -963,7 +967,7 @@ pub const GitIgnore = struct {
         return is_dir and mem.eql(u8, pattern.text, path);
     }
 
-    inline fn tailPackedU32(basename: []const u8, suffix_len: u8) u32 {
+    inline fn tailPackedU32(basename: []const u8, suffix_len: usize) u32 {
         var value: u32 = 0;
         const start = basename.len - suffix_len;
         @memcpy(@as([*]u8, @ptrCast(&value))[0..suffix_len], basename[start..][0..suffix_len]);
@@ -1018,7 +1022,7 @@ pub const GitIgnore = struct {
         return false;
     }
 
-    inline fn recordSuffixMatches(self: *const Self, basename: []const u8, is_dir: bool, best_index: *u16, ignored: *?bool) void {
+    inline fn recordSuffixMatches(self: *const Self, basename: []const u8, is_dir: bool, best_index: *usize, ignored: *?bool) void {
         if (basename.len == 0) return;
         const bucket_key = basename[basename.len - 1];
         const start = self.suffix_bucket_start[bucket_key];
@@ -1071,7 +1075,7 @@ pub const GitIgnore = struct {
                 if (basename.len < 8) break :blk mem.endsWith(u8, basename, pattern.suffix.?);
                 const tail_ptr = basename.ptr + basename.len - 8;
                 const tail: u64 = mem.readInt(u64, tail_ptr[0..8], .little);
-                const shift: u6 = @intCast(8 * (8 - @as(u32, suffix_len)));
+                const shift: u6 = @intCast(8 * (8 - suffix_len));
                 break :blk (tail >> shift) == pattern.suffix_u64;
             },
             else => mem.endsWith(u8, basename, pattern.suffix.?),

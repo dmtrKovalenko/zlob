@@ -10,8 +10,7 @@ use std::slice;
 
 /// Result of `zlob_match_paths()` - zero-copy references to input paths.
 ///
-/// This type holds references to the original input paths, not copies.
-/// The lifetime `'a` ensures the original paths remain valid while this exists.
+/// Matches borrow the input paths. A NOCHECK fallback belongs to this result.
 ///
 /// # Example
 ///
@@ -68,9 +67,18 @@ impl<'a> ZlobMatch<'a> {
 
     /// Returns the matched path at the given index, or `None` if out of bounds.
     ///
-    /// The returned reference has lifetime `'a`, tied to the original input paths.
+    /// A NOCHECK fallback is owned by the result, so references cannot outlive it.
+    ///
+    /// ```compile_fail
+    /// use zlob::{ZlobFlags, zlob_match_paths};
+    /// let paths = ["a.rs"];
+    /// let m = zlob_match_paths("*.txt", &paths, ZlobFlags::NOCHECK).unwrap().unwrap();
+    /// let fallback = m.get(0).unwrap();
+    /// drop(m);
+    /// println!("{fallback}");
+    /// ```
     #[inline]
-    pub fn get(&self, index: usize) -> Option<&'a str> {
+    pub fn get(&self, index: usize) -> Option<&str> {
         if index >= self.len() {
             return None;
         }
@@ -78,7 +86,7 @@ impl<'a> ZlobMatch<'a> {
             let ptr = *self.inner.zlo_pathv.add(index) as *const u8;
             let len = *self.inner.zlo_pathlen.add(index);
             let bytes = slice::from_raw_parts(ptr, len);
-            // SAFETY: The input was valid UTF-8 (&str), so the output is too
+            // SAFETY: The input paths and the original fallback pattern are UTF-8.
             Some(std::str::from_utf8_unchecked(bytes))
         }
     }
@@ -94,7 +102,7 @@ impl<'a> ZlobMatch<'a> {
     }
 
     /// Returns all matched paths as a vector of string slices.
-    pub fn as_strs(&self) -> Vec<&'a str> {
+    pub fn as_strs(&self) -> Vec<&str> {
         self.iter().collect()
     }
 
@@ -126,7 +134,7 @@ impl<'a> std::ops::Index<usize> for ZlobMatch<'a> {
 }
 
 impl<'a, 'b> IntoIterator for &'b ZlobMatch<'a> {
-    type Item = &'a str;
+    type Item = &'b str;
     type IntoIter = ZlobMatchIter<'a, 'b>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -147,7 +155,7 @@ pub struct ZlobMatchIter<'a, 'b> {
 }
 
 impl<'a, 'b> Iterator for ZlobMatchIter<'a, 'b> {
-    type Item = &'a str;
+    type Item = &'b str;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.front >= self.back {

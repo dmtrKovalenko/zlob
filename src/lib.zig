@@ -65,7 +65,7 @@ pub fn hasWildcards(s: []const u8) bool {
 pub fn match(allocator: std.mem.Allocator, io: std.Io, pattern: []const u8, flags_param: anytype) !?ZlobResults {
     const zflags = flagsToZlobFlags(flags_param);
 
-    var pzlob: zlob_t = undefined;
+    var pzlob: zlob_t = .{ .zlo_pathc = 0, .zlo_pathv = null, .zlo_offs = 0, .zlo_pathlen = undefined, .zlo_flags = 0 };
     const opt_result = try zlob.globSlice(allocator, io, pattern, zflags.toInt(), null, &pzlob);
 
     if (opt_result) |_| {
@@ -225,7 +225,7 @@ pub fn matchAt(allocator: std.mem.Allocator, io: std.Io, base_path: []const u8, 
     const pattern_z = try allocator.dupeSentinel(u8, pattern, 0);
     defer allocator.free(pattern_z);
 
-    var pzlob: zlob_t = undefined;
+    var pzlob: zlob_t = .{ .zlo_pathc = 0, .zlo_pathv = null, .zlo_offs = 0, .zlo_pathlen = undefined, .zlo_flags = 0 };
     const opt_result = try zlob.globAt(allocator, io, base_path, pattern_z.ptr, zflags.toInt(), null, &pzlob);
 
     if (opt_result) |_| {

@@ -14,7 +14,7 @@ pub fn check_simple_star_sufix(pattern: []const u8) struct { ?SingleSuffixMatche
     // A raw byte compare would treat `\` as a literal; leave escapes to fnmatch.
     if (std.mem.indexOfScalar(u8, suffix, '\\') != null) return .{ null, null };
 
-    const suffix_matcher = SuffixMatch{ .suffix = suffix, .suffix_len = @intCast(suffix.len) };
+    const suffix_matcher = SuffixMatch.new(suffix);
 
     // SingleSuffixMatcher works for suffixes up to 4 bytes (fits in u32)
     if (suffix.len >= 1 and suffix.len <= 4) {
@@ -26,74 +26,19 @@ pub fn check_simple_star_sufix(pattern: []const u8) struct { ?SingleSuffixMatche
 
 pub const SuffixMatch = struct {
     suffix: []const u8,
-    suffix_len: u16,
+    suffix_len: usize,
 
     pub fn new(suffix: []const u8) SuffixMatch {
         return SuffixMatch{
             .suffix = suffix,
-            .suffix_len = @intCast(suffix.len),
+            .suffix_len = suffix.len,
         };
     }
 
     pub fn match(self: SuffixMatch, string: []const u8) bool {
         if (string.len < self.suffix.len) return false;
 
-        const patternSuffix = self.suffix;
-        const actualSuffix = string[string.len - self.suffix.len ..];
-
-        if (actualSuffix.len <= 16) {
-            @branchHint(.likely);
-            if (actualSuffix.len < 4) {
-                const xor =
-                    (actualSuffix[0] ^ patternSuffix[0]) | (actualSuffix[actualSuffix.len - 1] ^ patternSuffix[actualSuffix.len - 1]) | (actualSuffix[actualSuffix.len / 2] ^ patternSuffix[actualSuffix.len / 2]);
-
-                return xor == 0;
-            }
-            var x: u32 = 0;
-            for ([_]usize{ 0, actualSuffix.len - 4, (actualSuffix.len / 8) * 4, actualSuffix.len - 4 - ((actualSuffix.len / 8) * 4) }) |n| {
-                x |= @as(u32, @bitCast(actualSuffix[n..][0..4].*)) ^ @as(u32, @bitCast(patternSuffix[n..][0..4].*));
-            }
-            return x == 0;
-        }
-
-        // use chunks of the vector based sized
-        const Chunk = if (std.simd.suggestVectorLength(u8)) |vec_size|
-            struct {
-                pub const size = vec_size;
-                pub const Chunk = @Vector(size, u8);
-                pub inline fn isNotEqual(chunk_a: Chunk, chunk_b: Chunk) bool {
-                    return @reduce(.Or, chunk_a != chunk_b);
-                }
-            }
-        else
-            struct {
-                pub const size = @sizeOf(usize);
-                pub const Chunk = usize;
-                pub inline fn isNotEqual(chunk_a: Chunk, chunk_b: Chunk) bool {
-                    return chunk_a != chunk_b;
-                }
-            };
-
-        inline for (1..6) |s| {
-            const n = 16 << s;
-            if (n <= Chunk.size and actualSuffix.len <= n) {
-                const V = @Vector(n / 2, u8);
-                var x = @as(V, actualSuffix[0 .. n / 2].*) ^ @as(V, patternSuffix[0 .. n / 2].*);
-                x |= @as(V, actualSuffix[actualSuffix.len - n / 2 ..][0 .. n / 2].*) ^ @as(V, patternSuffix[actualSuffix.len - n / 2 ..][0 .. n / 2].*);
-                const zero: V = @splat(0);
-                return !@reduce(.Or, x != zero);
-            }
-        }
-
-        for (0..(actualSuffix.len - 1) / Chunk.size) |i| {
-            const a_chunk: Chunk.Chunk = @bitCast(actualSuffix[i * Chunk.size ..][0..Chunk.size].*);
-            const b_chunk: Chunk.Chunk = @bitCast(patternSuffix[i * Chunk.size ..][0..Chunk.size].*);
-            if (Chunk.isNotEqual(a_chunk, b_chunk)) return false;
-        }
-
-        const last_a_chunk: Chunk.Chunk = @bitCast(actualSuffix[actualSuffix.len - Chunk.size ..][0..Chunk.size].*);
-        const last_b_chunk: Chunk.Chunk = @bitCast(patternSuffix[actualSuffix.len - Chunk.size ..][0..Chunk.size].*);
-        return !Chunk.isNotEqual(last_a_chunk, last_b_chunk);
+        return glob.pattern_context.eqlBytesInline(string[string.len - self.suffix.len ..], self.suffix);
     }
 };
 

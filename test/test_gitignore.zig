@@ -5,6 +5,31 @@ const zlobcore = @import("zlob_core");
 const fnmatch = zlob.fnmatch;
 const GitIgnore = zlobcore.GitIgnore;
 
+test "gitignore: ignore empty anchored rules" {
+    var gi = try GitIgnore.parse(testing.allocator, "//\n!//\n");
+    defer gi.deinit();
+    try testing.expectEqual(0, gi.patterns.len);
+}
+
+test "gitignore: long suffixes" {
+    const suffix: [257]u8 = @splat('x');
+    var gi = try GitIgnore.parse(testing.allocator, "*" ++ suffix);
+    defer gi.deinit();
+    try testing.expectEqual(1, gi.patterns.len);
+    try testing.expect(gi.isIgnored("file" ++ suffix, false));
+    try testing.expect(!gi.isIgnored("x", false));
+}
+
+test "gitignore: rules beyond 65535 retain their precedence" {
+    const rules = try testing.allocator.alloc(u8, 65536 * 2 + 3);
+    defer testing.allocator.free(rules);
+    for (0..65536) |i| @memcpy(rules[2 * i ..][0..2], "a\n");
+    @memcpy(rules[65536 * 2 ..], "!a\n");
+    var gi = try GitIgnore.parse(testing.allocator, rules);
+    defer gi.deinit();
+    try testing.expect(!gi.isIgnored("a", false));
+}
+
 // Test gitignore pattern parsing
 test "gitignore parse - empty content" {
     var gi = try GitIgnore.parse(testing.allocator, "");

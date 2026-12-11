@@ -655,6 +655,9 @@ const RecursiveGetdents64Walker = if (builtin.os.tag != .linux) struct {} else s
     pub fn init(allocator: Allocator, io: Io, start_path: []const u8, config: WalkerConfig) !RecursiveGetdents64Walker {
         _ = io; // Linux getdents64 backend uses raw syscalls; accepted for API parity with StdFsWalker.
 
+        var path_z: [4096:0]u8 = undefined;
+        if (start_path.len >= path_z.len) return error.NameTooLong;
+
         // Use smaller buffer for single-directory iteration (max_depth=0)
         // since we won't be recursing and don't need as much buffering.
         // Floored so the 8 bytes reserved for direntNameLen stay meaningful.
@@ -662,11 +665,6 @@ const RecursiveGetdents64Walker = if (builtin.os.tag != .linux) struct {} else s
         const buffer = try allocator.alignedAlloc(u8, .@"8", buffer_size);
         errdefer allocator.free(buffer);
 
-        const dir_stack = std.ArrayList(DirEntry).initCapacity(allocator, 16) catch
-            std.ArrayList(DirEntry).empty;
-
-        var path_z: [4096:0]u8 = undefined;
-        if (start_path.len >= 4096) return error.NameTooLong;
         @memcpy(path_z[0..start_path.len], start_path);
         path_z[start_path.len] = 0;
 
@@ -699,7 +697,7 @@ const RecursiveGetdents64Walker = if (builtin.os.tag != .linux) struct {} else s
             .root_dev = root_key.dev,
             .allocator = allocator,
             .config = config,
-            .dir_stack = dir_stack,
+            .dir_stack = std.ArrayList(DirEntry).initCapacity(allocator, 16) catch .empty,
             .path_stack = std.ArrayList(u8).empty,
             .visited = visited,
             .current_fd = start_fd,
@@ -1878,7 +1876,9 @@ pub const SingleDirIterator = struct {
 
                 // The name follows the header, NUL-terminated in the record.
                 const name_area = self.buffer[base + dirent64.NAME_OFFSET .. base + reclen];
-                const name = name_area[0..direntNameLen(name_area.ptr, name_area.len)];
+                const name_len = direntNameLen(name_area.ptr, name_area.len);
+                if (name_len == name_area.len) continue;
+                const name = name_area[0..name_len];
 
                 // Unified filtering for ".", "..", and hidden files
                 if (shouldSkipEntry(name, self.hidden)) continue;
