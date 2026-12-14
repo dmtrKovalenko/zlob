@@ -1,0 +1,10 @@
+[package]
+name = "zlob-bindgen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Regenerates rust/src/ffi.rs from include/zlob.h"
+
+[dependencies]
+bindgen = "0.72"
+[workspace]

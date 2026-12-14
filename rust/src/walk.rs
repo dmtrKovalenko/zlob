@@ -29,7 +29,15 @@ bitflags! {
     /// Bit values must match `ZLOB_WALK_*` in `include/zlob.h`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     pub struct WalkFlags: u32 {
-        /// Honor nested `.gitignore`/`.ignore` files; also skips `.git` dirs.
+        /// Honor `.gitignore` and `.ignore` files and skip `.git` directories.
+        ///
+        /// By default, the nearest matching `.ignore` rule takes precedence over
+        /// Git rules, even when a deeper `.gitignore` matches. Git rules stop at
+        /// the nearest `.git` or `.jj` boundary. Outside a repository, the
+        /// walker still reads `.gitignore` files.
+        ///
+        /// Repository `info/exclude` and the global excludes file have lower
+        /// precedence. Use [`Self::SKIP_DOT_IGNORE`] to skip `.ignore` rules.
         const GITIGNORE       = 1 << 0;
         /// Skip hidden (dot) files and don't descend into dot-directories.
         const SKIP_HIDDEN     = 1 << 1;
@@ -43,8 +51,34 @@ bitflags! {
         const ABORT_ON_ERROR  = 1 << 5;
         /// With [`Self::GITIGNORE`]: still descend into `.git` directories.
         const KEEP_GIT_DIR    = 1 << 6;
+        /// With [`Self::GITIGNORE`], skip repository `$GIT_DIR/info/exclude`
+        /// rules. These rules have lower precedence than `.gitignore` rules.
+        /// Linked worktrees use their common repository's `info/exclude`.
+        const NO_GIT_EXCLUDE  = 1 << 7;
+        /// With [`Self::GITIGNORE`], skip the lowest-priority excludes file.
+        ///
+        /// The repository's `core.excludesFile` takes precedence over the
+        /// user's setting in `$GIT_CONFIG_GLOBAL`, `~/.gitconfig`, or
+        /// `$XDG_CONFIG_HOME/git/config`. When the setting is absent, the
+        /// walker uses `$XDG_CONFIG_HOME/git/ignore` (`~/.config/git/ignore`
+        /// when `XDG_CONFIG_HOME` is unset). Anchored patterns are relative
+        /// to the worktree root.
+        const NO_GIT_GLOBAL   = 1 << 8;
 
-        /// `ignore`-crate like defaults: [`Self::GITIGNORE`] | [`Self::SKIP_HIDDEN`]
+        /// With [`Self::GITIGNORE`], inherit ancestor ignore rules.
+        ///
+        /// The nearest `.git` or `.jj` bounds Git rules. `.ignore` rules can
+        /// extend above it. In a standalone tree, ancestor `.gitignore` rules
+        /// also apply. The walk visits the explicitly selected directory even
+        /// if an ancestor rule excludes it.
+        const GITIGNORE_PARENTS = 1 << 9;
+
+        /// With [`Self::GITIGNORE`]: skip rules from `.gitignore` files.
+        const SKIP_GITIGNORE  = 1 << 10;
+        /// With [`Self::GITIGNORE`], skip rules from `.ignore` files.
+        const SKIP_DOT_IGNORE = 1 << 11;
+
+        /// Honor ignore rules and skip hidden entries.
         const RECOMMENDED     = Self::GITIGNORE.bits() | Self::SKIP_HIDDEN.bits();
     }
 }
@@ -216,6 +250,13 @@ impl WalkBuilder {
     }
 
     /// Number of worker threads. `0` (default) = one per CPU; `1` = run on the calling thread.
+    ///
+    /// This is an upper bound. On macOS directory syscalls serialize on
+    /// system-wide kernel locks and more than 6 workers make a warm walk
+    /// slower, so the pool is capped at 8 there and workers past the sixth
+    /// start only when the walk's directory syscalls are mostly off-CPU
+    /// (waiting for disk, for example). [`Self::max_workers`] returns the
+    /// pool size.
     pub fn threads(&mut self, n: usize) -> &mut Self {
         self.threads = n.min(u16::MAX as usize) as u16;
         self
@@ -228,8 +269,9 @@ impl WalkBuilder {
         self
     }
 
-    /// Number of worker threads a [`Self::run`] / [`Self::collect`] with the
-    /// current configuration will use (always >= 1). Every entry's
+    /// Size of the worker pool of a [`Self::run`] / [`Self::collect`] with the
+    /// current configuration (always >= 1); a walk can start fewer threads.
+    /// Every entry's
     /// [`WalkEntry::worker_id`] is strictly below this bound, so it is the
     /// exact size for caller-side per-worker shards:
     ///
@@ -303,19 +345,27 @@ impl WalkBuilder {
         }
     }
 
-    /// Stream entries through `visitor`, in parallel calling callback for every entry.
-    /// Returns assembled Walk
-    ///
-    /// the callback should neer panic, panicking = UB
+    /// Stream entries through a parallel visitor. Ignore rules are released
+    /// as workers finish their subtrees. Use [`Self::run`] to query them later.
+    /// The visitor must not panic across the native callback boundary.
+    pub fn visit<F>(&self, visitor: F) -> Result<()>
+    where
+        F: Fn(WalkEntry<'_>) -> WalkState + Sync,
+    {
+        self.run_inner(self.threads, &visitor, None)
+    }
+
+    /// Stream entries through a parallel visitor and retain the ignore rules.
+    /// The visitor must not panic across the native callback boundary.
     pub fn run<F>(&self, visitor: F) -> Result<WalkerOutcomeRules>
     where
         F: Fn(WalkEntry<'_>) -> WalkState + Sync,
     {
-        self.run_inner(self.threads, &move |e| visitor(e))
+        self.run_with_rules(self.threads, &visitor)
     }
 
-    /// Stream entries through `visitor` on the calling thread only.
-    /// This allows to pass non-Sync cb to the walker for example mutate reference
+    /// Stream entries on the calling thread so the visitor can borrow
+    /// mutable state without synchronization.
     ///
     /// Returns a [`WalkerOutcomeRules`] just like [`Self::run`].
     pub fn run_serial<F>(&self, mut visitor: F) -> Result<WalkerOutcomeRules>
@@ -335,16 +385,35 @@ impl WalkBuilder {
         // Capture by shared reference so the closure captures the *whole*
         // SerialBridge (Sync via unsafe impl above)
         let bridge_ref = &bridge;
-        self.run_inner(1, &move |e| {
+        self.run_with_rules(1, &move |e| {
             let f = unsafe { &mut *bridge_ref.ptr };
             f(e)
         })
     }
 
-    fn run_inner<F>(&self, threads: u16, visitor: &F) -> Result<WalkerOutcomeRules>
+    /// Request the native rules handle and transfer its ownership to the caller.
+    fn run_with_rules<F>(&self, threads: u16, visitor: &F) -> Result<WalkerOutcomeRules>
     where
         F: Fn(WalkEntry<'_>) -> WalkState + Sync,
     {
+        let mut raw = std::ptr::null_mut();
+        self.run_inner(threads, visitor, Some(&mut raw))?;
+        Ok(WalkerOutcomeRules { raw })
+    }
+
+    /// Pass the visitor to the native walker. An absent output slot enables
+    /// release of ignore rules as subtrees finish.
+    fn run_inner<F>(
+        &self,
+        threads: u16,
+        visitor: &F,
+        out_rules: Option<&mut *mut c_void>,
+    ) -> Result<()>
+    where
+        F: Fn(WalkEntry<'_>) -> WalkState + Sync,
+    {
+        /// Borrow the native entry for the duration of the callback and
+        /// translate the visitor's decision into the C API result.
         unsafe extern "C" fn zlob_callback<F>(
             entry: *const ffi::zlob_walk_entry_t,
             ctx: *mut c_void,
@@ -367,18 +436,17 @@ impl WalkBuilder {
 
         let (root, mut opts) = self.checked_options()?;
         opts.threads = threads;
-        let mut raw_rules: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             ffi::zlob_walk(
                 root.as_ptr(),
                 &opts,
                 Some(zlob_callback::<F>),
                 visitor as *const F as *mut c_void,
-                &mut raw_rules,
+                out_rules.map_or(std::ptr::null_mut(), std::ptr::from_mut),
             )
         };
         match rc {
-            0 => Ok(WalkerOutcomeRules { raw: raw_rules }),
+            0 => Ok(()),
             _ => Err(rc_to_error(rc)),
         }
     }
@@ -469,8 +537,8 @@ impl WalkResults {
         })
     }
 
-    /// Reusable ignore rules (`.gitignore` + `.ignore` + custom rules matcher) gathered during
-    /// the walk, for testing arbitrary paths afterwards. Always `Some` after a
+    /// Reusable ignore rules (`.gitignore` + `.ignore` + git exclude files +
+    /// custom rules matcher) gathered during the walk, for testing arbitrary paths afterwards. Always `Some` after a
     /// successful [`WalkBuilder::collect`] (empty when `GITIGNORE` was off or the
     /// tree had no ignore files).
     pub fn ignore_rules(&self) -> Option<IgnoreRules<'_>> {
@@ -817,6 +885,49 @@ mod tests {
         assert!(main_rs.inode().unwrap() != 0);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn metadata_for_files_and_directories_matches_filesystem() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = make_tree();
+        for requested in [
+            WalkMetadata::SIZE | WalkMetadata::MTIME | WalkMetadata::INODE,
+            WalkMetadata::INODE,
+        ] {
+            for threads in [1, 4] {
+                let results = WalkBuilder::new(dir.path())
+                    .unwrap()
+                    .options(WalkFlags::RECOMMENDED | WalkFlags::SORT)
+                    .threads(threads)
+                    .metadata(requested)
+                    .collect()
+                    .unwrap();
+                let mut actual = Vec::new();
+                let mut expected = Vec::new();
+                for entry in results.iter() {
+                    let stat = fs::symlink_metadata(entry.path()).unwrap();
+                    actual.push((entry.size(), entry.modified_ns(), entry.inode()));
+                    expected.push((
+                        requested.contains(WalkMetadata::SIZE).then_some(stat.len()),
+                        requested
+                            .contains(WalkMetadata::MTIME)
+                            .then_some(stat.mtime() * 1_000_000_000 + stat.mtime_nsec()),
+                        Some(stat.ino()),
+                    ));
+                }
+                assert_eq!(actual, expected);
+                assert_eq!(
+                    results
+                        .iter()
+                        .map(|entry| entry.relative_path_lossy().into_owned())
+                        .collect::<Vec<_>>(),
+                    vec!["Cargo.toml", "src", "src/main.rs"]
+                );
+            }
+        }
+    }
+
     #[test]
     fn parallel_run_visits_everything() {
         let dir = make_tree();
@@ -1015,6 +1126,13 @@ mod tests {
         b.threads(0);
         let auto = b.max_workers();
         assert!(auto >= 1);
+        // macOS caps the pool; other platforms honour the request.
+        b.threads(64);
+        if cfg!(target_os = "macos") {
+            assert_eq!(b.max_workers(), 8);
+        } else {
+            assert_eq!(b.max_workers(), 64);
+        }
     }
 
     #[test]
@@ -1149,6 +1267,127 @@ mod tests {
         assert!(!rules.is_ignored("main.rs"));
     }
 
+    // Regression: https://github.com/dmtrKovalenko/fff/pull/983
+    // `$GIT_DIR/info/exclude` is part of git's ignore stack: below the repo
+    // root .gitignore, above core.excludesFile. Linked worktrees share the
+    // main repository's copy through `commondir`.
+    #[test]
+    fn honors_git_info_exclude() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::create_dir_all(root.join(".git/worktrees/wt")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("excluded")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "excluded/\n*.log\n").unwrap();
+        fs::write(root.join(".gitignore"), "!keep.log\n").unwrap();
+        fs::write(root.join("src/a.txt"), "").unwrap();
+        fs::write(root.join("excluded/b.txt"), "").unwrap();
+        fs::write(root.join("keep.log"), "").unwrap();
+        fs::write(root.join("drop.log"), "").unwrap();
+
+        // NO_GIT_GLOBAL keeps the developer's own ~/.config/git/ignore out.
+        let flags = WalkFlags::RECOMMENDED | WalkFlags::NO_GIT_GLOBAL;
+        let names = |flags: WalkFlags, base: &std::path::Path| -> Vec<String> {
+            WalkBuilder::new(base)
+                .unwrap()
+                .options(flags | WalkFlags::SORT | WalkFlags::NO_REPORT_DIRS)
+                .threads(1)
+                .collect()
+                .unwrap()
+                .iter()
+                .map(|e| e.relative_path().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(names(flags, root), ["keep.log", "src/a.txt"]);
+        // the rules the watcher filters with agree
+        let results = WalkBuilder::new(root)
+            .unwrap()
+            .options(flags)
+            .collect()
+            .unwrap();
+        let rules = results.ignore_rules().expect("rules always present");
+        assert!(rules.is_ignored("excluded/b.txt"));
+        assert!(rules.is_ignored("drop.log"));
+        assert!(!rules.is_ignored("keep.log"));
+
+        // opt out
+        assert_eq!(
+            names(flags | WalkFlags::NO_GIT_EXCLUDE, root),
+            ["drop.log", "excluded/b.txt", "keep.log", "src/a.txt"]
+        );
+
+        // linked worktree: `.git` is a pointer file, commondir leads back here
+        fs::write(root.join(".git/worktrees/wt/commondir"), "../..\n").unwrap();
+        let wt = dir.path().parent().unwrap().join(format!(
+            "{}-wt",
+            dir.path().file_name().unwrap().to_string_lossy()
+        ));
+        fs::create_dir_all(wt.join("excluded")).unwrap();
+        fs::create_dir_all(wt.join("src")).unwrap();
+        fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", root.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+        fs::write(wt.join("src/a.txt"), "").unwrap();
+        fs::write(wt.join("excluded/b.txt"), "").unwrap();
+        let got = names(flags, &wt);
+        fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(got, ["src/a.txt"]);
+    }
+
+    /// Resolve a quoted repository excludes path and let `.gitignore`
+    /// re-include files that it excludes.
+    #[test]
+    fn honors_git_core_excludes_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join(".worktrees")).unwrap();
+        fs::write(root.join(".git/my ~ excludes"), ".worktrees/\n*.tmp\n").unwrap();
+        // Git config values treat `\` as an escape, so a Windows path is
+        // written by hand with forward slashes.
+        let excludes = root.join(".git/my ~ excludes");
+        let excludes = excludes.to_string_lossy().replace('\\', "/");
+        fs::write(
+            root.join(".git/config"),
+            format!("[core]\n\tbare = false\n\texcludesFile = \"{excludes}\"\n"),
+        )
+        .unwrap();
+        fs::write(root.join(".gitignore"), "!keep.tmp\n").unwrap();
+        fs::write(root.join(".worktrees/hit.ts"), "").unwrap();
+        fs::write(root.join("hit.ts"), "").unwrap();
+        fs::write(root.join("scratch.tmp"), "").unwrap();
+        fs::write(root.join("keep.tmp"), "").unwrap();
+
+        let names = |flags: WalkFlags| -> Vec<String> {
+            WalkBuilder::new(root)
+                .unwrap()
+                .options(flags | WalkFlags::GITIGNORE | WalkFlags::SORT | WalkFlags::NO_REPORT_DIRS)
+                .threads(1)
+                .collect()
+                .unwrap()
+                .iter()
+                .map(|e| e.relative_path().to_string_lossy().into_owned())
+                .collect()
+        };
+        assert_eq!(
+            names(WalkFlags::empty()),
+            [".gitignore", "hit.ts", "keep.tmp"]
+        );
+        assert_eq!(
+            names(WalkFlags::NO_GIT_GLOBAL),
+            [
+                ".gitignore",
+                ".worktrees/hit.ts",
+                "hit.ts",
+                "keep.tmp",
+                "scratch.tmp"
+            ]
+        );
+    }
+
     // Regression: https://github.com/dmtrKovalenko/fff/issues/723
     // Standard allowlist pattern: ignore everything, then re-include files with
     // extensions and every directory needed to reach them.
@@ -1244,6 +1483,60 @@ mod tests {
         assert!(!rules.is_ignored("src/deep/a.txt"));
         assert!(rules.is_ignored("Makefile"));
         assert!(rules.is_ignored("src/noext"));
+    }
+
+    #[test]
+    fn ignore_sources_can_be_disabled_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/.gitignore"), "from-git\n").unwrap();
+        fs::write(root.join("nested/.ignore"), "from-dot\n").unwrap();
+        for path in [".git/config", "nested/from-git", "nested/from-dot", "extra"] {
+            fs::write(root.join(path), "").unwrap();
+        }
+
+        for skipped in [
+            WalkFlags::empty(),
+            WalkFlags::SKIP_GITIGNORE,
+            WalkFlags::SKIP_DOT_IGNORE,
+            WalkFlags::SKIP_GITIGNORE | WalkFlags::SKIP_DOT_IGNORE,
+        ] {
+            let result = WalkBuilder::new(root)
+                .unwrap()
+                .options(WalkFlags::GITIGNORE | WalkFlags::NO_GIT_GLOBAL | skipped)
+                .threads(1)
+                .extra_ignore(&["/extra"])
+                .unwrap()
+                .collect()
+                .unwrap();
+            let rules = result.ignore_rules().unwrap();
+            for (path, is_ignored) in [
+                (
+                    "nested/from-git",
+                    !skipped.contains(WalkFlags::SKIP_GITIGNORE),
+                ),
+                (
+                    "nested/from-dot",
+                    !skipped.contains(WalkFlags::SKIP_DOT_IGNORE),
+                ),
+                ("extra", true),
+            ] {
+                assert_eq!(rules.is_ignored(path), is_ignored);
+                assert_eq!(
+                    result
+                        .iter()
+                        .any(|entry| entry.relative_path() == Path::new(path)),
+                    !is_ignored
+                );
+            }
+            assert!(
+                !result
+                    .iter()
+                    .any(|entry| entry.relative_path().starts_with(".git"))
+            );
+        }
     }
 
     #[test]
@@ -1471,9 +1764,7 @@ mod tests {
         assert_eq!(err, ZlobError::PermissionDenied);
     }
 
-    // Guards against drift between the Rust bitflags and the C header. The
-    // walk/meta constants come from bindgen (real build only).
-    #[cfg(not(docsrs))]
+    // Guards against drift between the Rust bitflags and the C header.
     #[test]
     fn flag_values_match_c_header() {
         assert_eq!(WalkFlags::GITIGNORE.bits(), ffi::ZLOB_WALK_GITIGNORE as u32);
@@ -1497,6 +1788,22 @@ mod tests {
         assert_eq!(
             WalkFlags::KEEP_GIT_DIR.bits(),
             ffi::ZLOB_WALK_KEEP_GIT_DIR as u32
+        );
+        assert_eq!(
+            WalkFlags::NO_GIT_EXCLUDE.bits(),
+            ffi::ZLOB_WALK_NO_GIT_EXCLUDE as u32
+        );
+        assert_eq!(
+            WalkFlags::NO_GIT_GLOBAL.bits(),
+            ffi::ZLOB_WALK_NO_GIT_GLOBAL as u32
+        );
+        assert_eq!(
+            WalkFlags::SKIP_GITIGNORE.bits(),
+            ffi::ZLOB_WALK_SKIP_GITIGNORE as u32
+        );
+        assert_eq!(
+            WalkFlags::SKIP_DOT_IGNORE.bits(),
+            ffi::ZLOB_WALK_SKIP_DOT_IGNORE as u32
         );
         assert_eq!(
             WalkFlags::RECOMMENDED,

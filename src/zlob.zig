@@ -46,9 +46,7 @@ fn lastSepPos(s: []const u8) ?usize {
     return null;
 }
 
-const c_zlob = @cImport({
-    @cInclude("zlob.h");
-});
+const c_zlob = @import("zlob_header");
 
 pub const fnmatch = fnmatch_impl;
 pub const pattern_context = pattern_context_internal;
@@ -176,7 +174,7 @@ fn globLiteralPath(allocator: Allocator, path: []const u8, flags: ZlobFlags, pzl
     }
 
     const needs_slash = flags.mark and is_dir;
-    try ResultsList.emitSingle(allocator, pzlob, dooffsSlots(flags, pzlob), return_path, needs_slash);
+    try ResultsList.emitSingle(allocator, pzlob, flags, return_path, needs_slash);
 
     return true;
 }
@@ -205,10 +203,20 @@ pub const DT_DIR = std.c.DT.DIR;
 /// Falls back to heap-allocated arrays when the inline capacity is exceeded.
 pub const ResultsList = struct {
     const INLINE_CAP = 32;
+    /// Bytes reserved per expected result by initWithCapacity: a typical
+    /// repo-relative path plus its NUL. Reserving up front turns the byte
+    /// buffer's many small reallocs (each a copy + fresh page faults) into
+    /// one or two doublings.
+    const BYTES_PER_RESULT = 48;
+    /// Smallest byte-buffer growth step once the reserve is exhausted.
+    const MIN_BYTES_GROWTH = 4096;
 
-    /// Heap-allocated record buffers (null when using inline)
-    heap_offsets: ?[*]usize = null,
-    heap_lengths: ?[*]usize = null,
+    /// Heap-allocated record buffers (null when using inline). Offsets and
+    /// lengths are u32: paths are far shorter, and the byte buffer is
+    /// capped at 4 GiB (addPath fails past it), so this halves the record
+    /// traffic per result.
+    heap_offsets: ?[*]u32 = null,
+    heap_lengths: ?[*]u32 = null,
 
     count: usize = 0,
     capacity: usize = INLINE_CAP,
@@ -219,29 +227,34 @@ pub const ResultsList = struct {
     bytes: std.ArrayList(u8) = .empty,
     // Inline record buffers for small result sets - avoids heap allocation
     // for the records of <=32 results
-    inline_offsets: [INLINE_CAP]usize = undefined,
-    inline_lengths: [INLINE_CAP]usize = undefined,
+    inline_offsets: [INLINE_CAP]u32 = undefined,
+    inline_lengths: [INLINE_CAP]u32 = undefined,
 
     /// Initialize with inline (stack) record capacity.
     pub fn init(allocator: Allocator) ResultsList {
         return .{ .allocator = allocator };
     }
 
-    /// Initialize with pre-allocated record capacity.
+    /// Initialize with pre-allocated record capacity, plus BYTES_PER_RESULT
+    /// bytes of path storage per record.
     /// If requested capacity <= INLINE_CAP, uses the inline buffer (no heap alloc).
     /// Otherwise allocates on the heap.
     pub fn initWithCapacity(allocator: Allocator, capacity: usize) Allocator.Error!ResultsList {
         if (capacity <= INLINE_CAP) {
             return init(allocator);
         }
-        const ho = try allocator.alloc(usize, capacity);
+        const ho = try allocator.alloc(u32, capacity);
         errdefer allocator.free(ho);
-        const hl = try allocator.alloc(usize, capacity);
+        const hl = try allocator.alloc(u32, capacity);
+        errdefer allocator.free(hl);
+        var bytes: std.ArrayList(u8) = .empty;
+        try bytes.ensureTotalCapacityPrecise(allocator, capacity * BYTES_PER_RESULT);
         return .{
             .heap_offsets = ho.ptr,
             .heap_lengths = hl.ptr,
             .capacity = capacity,
             .allocator = allocator,
+            .bytes = bytes,
         };
     }
 
@@ -250,13 +263,13 @@ pub const ResultsList = struct {
     }
 
     /// Get pointer to current offsets storage
-    inline fn offsetsPtr(self: *ResultsList) [*]usize {
-        return self.heap_offsets orelse @as([*]usize, @ptrCast(&self.inline_offsets));
+    inline fn offsetsPtr(self: *ResultsList) [*]u32 {
+        return self.heap_offsets orelse @as([*]u32, @ptrCast(&self.inline_offsets));
     }
 
     /// Get pointer to current lengths storage
-    inline fn lengthsPtr(self: *ResultsList) [*]usize {
-        return self.heap_lengths orelse @as([*]usize, @ptrCast(&self.inline_lengths));
+    inline fn lengthsPtr(self: *ResultsList) [*]u32 {
+        return self.heap_lengths orelse @as([*]u32, @ptrCast(&self.inline_lengths));
     }
 
     pub fn deinit(self: *ResultsList) void {
@@ -271,9 +284,9 @@ pub const ResultsList = struct {
     /// inline to heap if needed.
     fn grow(self: *ResultsList, min_capacity: usize) Allocator.Error!void {
         const new_cap = @max(min_capacity, self.capacity * 2);
-        const new_offsets = try self.allocator.alloc(usize, new_cap);
+        const new_offsets = try self.allocator.alloc(u32, new_cap);
         errdefer self.allocator.free(new_offsets);
-        const new_lengths = try self.allocator.alloc(usize, new_cap);
+        const new_lengths = try self.allocator.alloc(u32, new_cap);
         // Copy existing data
         if (self.count > 0) {
             @memcpy(new_offsets[0..self.count], self.offsetsPtr()[0..self.count]);
@@ -296,11 +309,20 @@ pub const ResultsList = struct {
             try self.grow(self.capacity + 1);
         }
         const off = self.bytes.items.len;
-        try self.bytes.ensureUnusedCapacity(self.allocator, path_len + 1);
-        self.bytes.items.len += path_len + 1;
+        const needed = off + path_len + 1;
+        // u32 records: the byte buffer cannot address past 4 GiB.
+        if (needed > std.math.maxInt(u32)) return error.OutOfMemory;
+        if (needed > self.bytes.capacity) {
+            // Geometric growth with a floor, so a list that outgrows its
+            // reserve reallocates a handful of times, not once per few
+            // hundred results.
+            const new_cap = @max(needed, @max(self.bytes.capacity * 2, MIN_BYTES_GROWTH));
+            try self.bytes.ensureTotalCapacityPrecise(self.allocator, new_cap);
+        }
+        self.bytes.items.len = needed;
         self.bytes.items[off + path_len] = 0;
-        self.offsetsPtr()[self.count] = off;
-        self.lengthsPtr()[self.count] = path_len;
+        self.offsetsPtr()[self.count] = @intCast(off);
+        self.lengthsPtr()[self.count] = @intCast(path_len);
         self.count += 1;
         return self.bytes.items[off..][0..path_len];
     }
@@ -322,6 +344,23 @@ pub const ResultsList = struct {
         return self.count;
     }
 
+    /// Bulk-append every path of `other` (records and bytes copied wholesale,
+    /// offsets rebased). `other` is left untouched.
+    pub fn appendAll(self: *ResultsList, other: *ResultsList) Allocator.Error!void {
+        const n = other.count;
+        if (n == 0) return;
+        if (self.count + n > self.capacity) try self.grow(self.count + n);
+        const base = self.bytes.items.len;
+        // Offsets are u32; refuse to silently truncate past 4 GiB of paths.
+        if (base + other.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+        try self.bytes.appendSlice(self.allocator, other.bytes.items);
+        const src_off = other.offsetsPtr()[0..n];
+        const dst_off = self.offsetsPtr()[self.count..][0..n];
+        for (dst_off, src_off) |*d, o| d.* = @intCast(base + o);
+        @memcpy(self.lengthsPtr()[self.count..][0..n], other.lengthsPtr()[0..n]);
+        self.count += n;
+    }
+
     /// View of the i-th path's bytes. Invalidated by any subsequent addPath.
     pub fn getPath(self: *ResultsList, i: usize) []const u8 {
         return self.bytes.items[self.offsetsPtr()[i]..][0..self.lengthsPtr()[i]];
@@ -330,7 +369,8 @@ pub const ResultsList = struct {
     /// Emit the collected results into `pzlob`
     fn emit(self: *ResultsList, offs: usize, pzlob: *zlob_t) Allocator.Error!void {
         const count = self.count;
-        const pathv_buf = try self.allocator.alloc([*c]u8, offs + count + 1);
+        const slots = std.math.add(usize, offs, count + 1) catch return error.OutOfMemory;
+        const pathv_buf = try self.allocator.alloc([*c]u8, slots);
         errdefer self.allocator.free(pathv_buf);
         const pathlen_buf = try self.allocator.alloc(usize, count + 2);
 
@@ -346,6 +386,7 @@ pub const ResultsList = struct {
         pathlen_buf[count] = @intFromPtr(base);
         pathlen_buf[count + 1] = self.bytes.capacity;
 
+        pzlob.zlo_offs = offs;
         pzlob.zlo_pathc = count;
         pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
         pzlob.zlo_pathlen = pathlen_buf.ptr;
@@ -355,17 +396,16 @@ pub const ResultsList = struct {
         self.bytes = .empty;
     }
 
-    /// `offs` is the ZLOB_DOOFFS reserved-slot count, threaded through so a
-    /// lone result reserves them just like a full result set does.
-    pub fn emitSingle(allocator: Allocator, pzlob: *zlob_t, offs: usize, path: []const u8, append_slash: bool) Allocator.Error!void {
+    /// Literal paths honor APPEND and DOOFFS just like wildcard matches.
+    pub fn emitSingle(allocator: Allocator, pzlob: *zlob_t, flags: ZlobFlags, path: []const u8, append_slash: bool) Allocator.Error!void {
         var list = ResultsList.init(allocator);
-        defer list.deinit(); // we move the ownership in the last line of list.emit
+        defer list.deinit();
         const total = path.len + @intFromBool(append_slash);
         const dst = try list.addPath(total);
         @memcpy(dst[0..path.len], path);
 
         if (append_slash) dst[path.len] = '/';
-        try list.emit(offs, pzlob); // moves list into pzlob
+        _ = try finalizeResults(allocator, &list, flags, pzlob, true);
     }
 };
 
@@ -643,7 +683,7 @@ fn globWithWildcardDirsOptimized(allocator: std.mem.Allocator, pattern: []const 
     else
         ".";
 
-    try expandWildcardComponents(allocator, start_dir, components, 0, &result_paths, directories_only, flags, errfunc, io, base_dir, fs_provider, base_dir, start_dir);
+    try expandWildcardComponents(allocator, start_dir, components, &result_paths, directories_only, flags, errfunc, io, base_dir, fs_provider);
 
     if (result_paths.len() == 0) {
         if (flags.nocheck) {
@@ -652,7 +692,7 @@ fn globWithWildcardDirsOptimized(allocator: std.mem.Allocator, pattern: []const 
         return null;
     }
 
-    return finalizeResults(allocator, &result_paths, flags, pzlob);
+    return finalizeResults(allocator, &result_paths, flags, pzlob, false);
 }
 
 /// One path component of a wildcard-dirs pattern, with its match state
@@ -673,14 +713,37 @@ const WildcardComponent = struct {
     }
 };
 
-/// `current_dir` is the full path from the walk root, used for results and
-/// error reporting. `(rel_base, rel_path)` names the same directory relative
-/// to an already-open ancestor fd where the platform offers one.
+// Each active directory iterator and its buffers must stay at a stable
+// address while we visit children. Reuse the same frame for siblings.
+const WildcardFrame = struct {
+    parent: ?*WildcardFrame = null,
+    child: ?*WildcardFrame = null,
+    iter: walker.DirIterator = undefined,
+    opened: bool = false,
+    path_buf: [4096]u8 = undefined,
+    rel_buf: [4096]u8 = undefined,
+    dir: []const u8 = undefined,
+    rel_base: ?std.Io.Dir = null,
+    rel_path: []const u8 = undefined,
+
+    fn getChild(self: *WildcardFrame, allocator: Allocator) !*WildcardFrame {
+        if (self.child) |child| return child;
+        const child = try allocator.create(WildcardFrame);
+        child.* = .{ .parent = self };
+        self.child = child;
+        return child;
+    }
+
+    fn close(self: *WildcardFrame) void {
+        if (self.opened) self.iter.close();
+        self.opened = false;
+    }
+};
+
 fn expandWildcardComponents(
     allocator: std.mem.Allocator,
-    current_dir: []const u8,
+    start_dir: []const u8,
     components: []const WildcardComponent,
-    component_idx: usize,
     results: *ResultsList,
     directories_only: bool,
     flags: ZlobFlags,
@@ -688,119 +751,110 @@ fn expandWildcardComponents(
     io: Io,
     base_dir: ?std.Io.Dir,
     fs_provider: walker.AltFs,
-    rel_base: ?std.Io.Dir,
-    rel_path: []const u8,
 ) !void {
-    if (component_idx > 65536) {
-        @branchHint(.unlikely);
-
-        return error.Aborted;
+    if (components.len == 0) return results.appendPath(start_dir);
+    var root = WildcardFrame{ .dir = start_dir, .rel_base = base_dir, .rel_path = start_dir };
+    var frame = &root;
+    defer {
+        while (frame.child) |child| frame = child;
+        while (frame.parent) |parent| {
+            frame.close();
+            allocator.destroy(frame);
+            frame = parent;
+        }
+        root.close();
     }
 
-    if (component_idx >= components.len) {
-        @branchHint(.unlikely);
+    var index: usize = 0;
+    visit: while (true) {
+        const component = &components[index];
+        const ctx = &component.ctx;
+        const final = index + 1 == components.len;
 
-        try results.appendPath(current_dir);
-        return;
-    }
+        // A literal consumes one component. An iterator resumes at its next
+        // entry whenever a child completes.
+        descend: {
+            if (!ctx.has_wildcards and !component.is_extglob) {
+                const path = buildPathInBuffer(&frame.path_buf, frame.dir, component.text) orelse break :descend;
+                const rel = if (frame.rel_path.ptr == frame.dir.ptr and frame.rel_path.len == frame.dir.len)
+                    path
+                else
+                    buildPathInBuffer(&frame.rel_buf, frame.rel_path, component.text) orelse break :descend;
+                if (final) {
+                    const dir = frame.rel_base orelse std.Io.Dir.cwd();
+                    const stat = dir.statFile(io, rel, .{}) catch break :descend;
+                    if (!directories_only or stat.kind == .directory) try results.appendPath(path);
+                    break :descend;
+                }
+                const child = try frame.getChild(allocator);
+                child.dir = path;
+                child.rel_base = frame.rel_base;
+                child.rel_path = rel;
+                frame = child;
+                index += 1;
+                continue :visit;
+            }
 
-    const component = &components[component_idx];
-    const is_final = component_idx == components.len - 1;
-
-    const component_ctx = &component.ctx;
-    const has_extglob_pattern = component.is_extglob;
-    const needs_wildcard_matching = component_ctx.has_wildcards or has_extglob_pattern;
-
-    if (needs_wildcard_matching) {
-        const hidden_config = walker.HiddenConfig.fromPatternAndFlags(
-            component_ctx.starts_with_dot,
-            component_ctx.is_dot_or_dotdot,
-            flags.period,
-        );
-
-        var iter: walker.DirIterator = undefined;
-        const opened = walker.DirIterator.openHandledInto(&iter, io, rel_path, rel_base, hidden_config, fs_provider, .{
-            .err_callback = errfunc,
-            .abort_on_error = flags.err,
-            .report_path = current_dir,
-        }) catch return error.Aborted;
-        if (!opened) return;
-        defer iter.close();
-
-        const child_base = iter.relativeBase();
-
-        while (iter.next()) |entry| {
-            const name = entry.name;
-            if (!is_final and entry.kind != .directory) continue;
-
-            const matches = if (has_extglob_pattern) blk: {
-                break :blk fnmatch_impl.matchExtglob(component.text, name);
-            } else if (is_final and component_ctx.single_suffix_matcher != null)
-                component_ctx.single_suffix_matcher.?.matchSuffix(name)
-            else
-                fnmatch_impl.fnmatchWithContext(component_ctx, name, .{});
-
-            if (matches) {
-                if (is_final) {
+            if (!frame.opened) {
+                const hidden = walker.HiddenConfig.fromPatternAndFlags(ctx.starts_with_dot, ctx.is_dot_or_dotdot, flags.period);
+                frame.opened = walker.DirIterator.openHandledInto(&frame.iter, io, frame.rel_path, frame.rel_base, hidden, fs_provider, .{
+                    .err_callback = errfunc,
+                    .abort_on_error = flags.err,
+                    .report_path = frame.dir,
+                    .ignore_not_dir = true,
+                }) catch return error.Aborted;
+                if (!frame.opened) break :descend;
+            }
+            while (frame.iter.next()) |entry| {
+                if (!final and entry.kind != .directory and entry.kind != .unknown) continue;
+                const name = entry.name;
+                const matches = if (component.is_extglob)
+                    fnmatch_impl.matchExtglob(component.text, name)
+                else if (final and ctx.single_suffix_matcher != null)
+                    ctx.single_suffix_matcher.?.matchSuffix(name)
+                else
+                    fnmatch_impl.fnmatchWithContext(ctx, name, .{});
+                if (!matches) continue;
+                if (final) {
                     if (directories_only and entry.kind != .directory) continue;
-                    // Build "dir/name" straight into the results buffer;
-                    // recursing would stage it in a stack buffer first.
-                    const use_dir = current_dir.len > 0 and !mem.eql(u8, current_dir, ".");
-                    const total_len = if (use_dir) current_dir.len + 1 + name.len else name.len;
-                    if (total_len >= 4096) continue;
-                    const dst = try results.addPath(total_len);
+                    const use_dir = frame.dir.len > 0 and !mem.eql(u8, frame.dir, ".");
+                    const len = if (use_dir) frame.dir.len + 1 + name.len else name.len;
+                    if (len >= 4096) continue;
+                    const dst = try results.addPath(len);
                     if (use_dir) {
-                        @memcpy(dst[0..current_dir.len], current_dir);
-                        dst[current_dir.len] = '/';
-                        @memcpy(dst[current_dir.len + 1 ..][0..name.len], name);
-                    } else {
-                        @memcpy(dst[0..name.len], name);
+                        @memcpy(dst[0..frame.dir.len], frame.dir);
+                        dst[frame.dir.len] = '/';
                     }
+                    @memcpy(dst[len - name.len ..], name);
                     continue;
                 }
-
-                var new_path_buf: [4096]u8 = undefined;
-                const new_path = buildPathInBuffer(&new_path_buf, current_dir, name);
-                if (new_path.len >= 4096) continue;
-
-                if (child_base) |cb| {
-                    try expandWildcardComponents(allocator, new_path, components, component_idx + 1, results, directories_only, flags, errfunc, io, base_dir, fs_provider, cb, name);
+                const path = buildPathInBuffer(&frame.path_buf, frame.dir, name) orelse continue;
+                const child = try frame.getChild(allocator);
+                child.dir = path;
+                if (frame.iter.relativeBase()) |base| {
+                    child.rel_base = base;
+                    child.rel_path = name;
                 } else {
-                    var rel_buf: [4096]u8 = undefined;
-                    const new_rel = if (rel_path.len == current_dir.len and rel_path.ptr == current_dir.ptr)
-                        new_path
+                    child.rel_base = frame.rel_base;
+                    child.rel_path = if (frame.rel_path.ptr == frame.dir.ptr and frame.rel_path.len == frame.dir.len)
+                        path
                     else
-                        buildPathInBuffer(&rel_buf, rel_path, name);
-                    if (new_rel.len >= 4096) continue;
-                    try expandWildcardComponents(allocator, new_path, components, component_idx + 1, results, directories_only, flags, errfunc, io, base_dir, fs_provider, rel_base, new_rel);
+                        buildPathInBuffer(&frame.rel_buf, frame.rel_path, name) orelse continue;
                 }
+                frame = child;
+                index += 1;
+                continue :visit;
             }
         }
-    } else {
-        // Literal component - just check if it exists
-        var new_path_buf: [4096]u8 = undefined;
-        const new_path = buildPathInBuffer(&new_path_buf, current_dir, component.text);
 
-        if (new_path.len >= 4096) return;
-
-        var rel_buf: [4096]u8 = undefined;
-        const new_rel = if (rel_path.len == current_dir.len and rel_path.ptr == current_dir.ptr)
-            new_path
-        else
-            buildPathInBuffer(&rel_buf, rel_path, component.text);
-        if (new_rel.len >= 4096) return;
-
-        if (!is_final) {
-            // For non-final literal components, skip the stat() syscall entirely.
-            // Just try to recurse - if the path doesn't exist, the next opendir will fail gracefully.
-            try expandWildcardComponents(allocator, new_path, components, component_idx + 1, results, directories_only, flags, errfunc, io, base_dir, fs_provider, rel_base, new_rel);
-        } else {
-            // For final component, we need stat to check existence and directory-ness
-            const root = rel_base orelse std.Io.Dir.cwd();
-            const stat = root.statFile(io, new_rel, .{}) catch return;
-            if (directories_only and stat.kind != .directory) return;
-            try expandWildcardComponents(allocator, new_path, components, component_idx + 1, results, directories_only, flags, errfunc, io, base_dir, fs_provider, rel_base, new_rel);
+        // Only wildcard ancestors have more entries to try.
+        frame.close();
+        while (frame.parent) |parent| {
+            frame = parent;
+            index -= 1;
+            if (frame.opened) continue :visit;
         }
+        return;
     }
 }
 
@@ -817,9 +871,35 @@ fn globSingle(allocator: std.mem.Allocator, pattern: []const u8, brace_parsed: ?
     return result;
 }
 
-fn globSingleInner(allocator: std.mem.Allocator, pattern: []const u8, brace_parsed: ?*const brace_optimizer.BracedPattern, flags_in: ZlobFlags, errfunc: zlob_errfunc_t, pzlob: *zlob_t, gitignore_filter: ?*GitIgnore, io: Io, base_dir: ?std.Io.Dir, fs_provider: walker.AltFs) !?void {
+/// True when a component after the pattern's literal prefix could climb out
+/// of the start directory: a `..` component, or a wildcard component that
+/// starts with '.' (POSIX: `.*` matches `..`). Conservative: any ".." text or
+/// any component starting with '.' after the first wildcard/brace counts.
+fn patternMayEscapeStartDir(pattern: []const u8) bool {
+    const first_magic = std.mem.indexOfAny(u8, pattern, "*?[{") orelse return false;
+    const tail = pattern[first_magic..];
+    if (std.mem.indexOf(u8, tail, "..") != null) return true;
+    var i: usize = 0;
+    while (i < tail.len) : (i += 1) {
+        if (tail[i] == '.' and (i == 0 or tail[i - 1] == '/' or tail[i - 1] == '{' or tail[i - 1] == ','))
+            return true;
+    }
+    return false;
+}
+
+fn globSingleInner(allocator: std.mem.Allocator, pattern: []const u8, brace_parsed: ?*const brace_optimizer.BracedPattern, flags_in: ZlobFlags, errfunc: zlob_errfunc_t, pzlob: *zlob_t, gitignore_filter: ?*GitIgnore, io: Io, base_dir: ?std.Io.Dir, fs_provider_in: walker.AltFs) !?void {
     var effective_pattern = pattern;
     var flags = flags_in;
+
+    // Linux getdents: one short-read-is-EOF verdict per start directory,
+    // probed on the first directory this call opens and reused by every
+    // directory below it (see walker.TrustCache). Withheld when the pattern
+    // could climb out of the start directory, which the probe never examined.
+    var trust_cache = walker.TrustCache{};
+    var fs_provider = fs_provider_in;
+    if (builtin.os.tag == .linux and !fs_provider.isAltDirFunc() and !patternMayEscapeStartDir(pattern)) {
+        fs_provider.trust = &trust_cache;
+    }
 
     if (pattern.len > 0 and isSep(pattern[pattern.len - 1])) {
         flags.onlydir = true;
@@ -911,7 +991,6 @@ fn globSingleInner(allocator: std.mem.Allocator, pattern: []const u8, brace_pars
     // Without it, ** is treated as * (glibc-compatible behavior)
     if (flags.doublestar_recursive) {
         if (mem.indexOf(u8, effective_pattern, "**")) |double_star_pos| {
-            var dirname_buf: [4096:0]u8 = undefined;
             var dirname: []const u8 = ".";
             var pattern_from_doublestar: []const u8 = effective_pattern;
 
@@ -929,15 +1008,11 @@ fn globSingleInner(allocator: std.mem.Allocator, pattern: []const u8, brace_pars
 
                 if (last_slash_before) |slash_pos| {
                     // e.g., "foo/bar/**/*.c" → dirname="foo/bar", pattern="**/*.c"
-                    @memcpy(dirname_buf[0..slash_pos], effective_pattern[0..slash_pos]);
-                    dirname_buf[slash_pos] = 0;
-                    dirname = dirname_buf[0..slash_pos];
+                    dirname = effective_pattern[0..slash_pos];
                     pattern_from_doublestar = effective_pattern[slash_pos + 1 ..];
                 } else {
                     // e.g., "./**/*.c" → dirname=".", pattern="**/*.c"
-                    @memcpy(dirname_buf[0..double_star_pos], effective_pattern[0..double_star_pos]);
-                    dirname_buf[double_star_pos] = 0;
-                    dirname = dirname_buf[0..double_star_pos];
+                    dirname = effective_pattern[0..double_star_pos];
                     pattern_from_doublestar = effective_pattern[double_star_pos..];
                 }
             }
@@ -988,14 +1063,11 @@ fn globSingleInner(allocator: std.mem.Allocator, pattern: []const u8, brace_pars
         }
     }
 
-    var dirname_buf: [4096:0]u8 = undefined;
     var dirname: []const u8 = ".";
     var filename_pattern: []const u8 = effective_pattern;
 
     if (dir_end > 0) {
-        @memcpy(dirname_buf[0..dir_end], effective_pattern[0..dir_end]);
-        dirname_buf[dir_end] = 0;
-        dirname = dirname_buf[0..dir_end];
+        dirname = effective_pattern[0..dir_end];
         filename_pattern = effective_pattern[dir_end + 1 ..];
     }
 
@@ -1013,7 +1085,7 @@ fn returnPatternAsResult(allocator: std.mem.Allocator, pattern: []const u8, flag
     var single = ResultsList.init(allocator);
     defer single.deinit();
     try single.appendPath(pattern);
-    return finalizeResults(allocator, &single, flags, pzlob);
+    return finalizeResults(allocator, &single, flags, pzlob, true);
 }
 
 const expandTilde = utils.expandTilde;
@@ -1050,6 +1122,7 @@ fn globInternalSlice(allocator: std.mem.Allocator, pattern: []const u8, flags: c
     if (!gf.append) {
         pzlob.zlo_pathc = 0;
         pzlob.zlo_pathv = null;
+        pzlob.zlo_flags = 0;
         if (!gf.dooffs) {
             pzlob.zlo_offs = 0;
         }
@@ -1122,9 +1195,7 @@ fn globInternalSlice(allocator: std.mem.Allocator, pattern: []const u8, flags: c
     // Perform the actual globbing
     const result = blk: {
         if (walk_flags.brace and brace_optimizer.containsBraces(pattern_slice)) {
-            var opt = brace_optimizer.analyzeBracedPattern(allocator, pattern_slice) catch {
-                break :blk try globBraceExpand(allocator, pattern_slice, walk_flags, errfunc, pzlob, gitignore_ptr, io, base_dir, fs_provider);
-            };
+            var opt = try brace_optimizer.analyzeBracedPattern(allocator, pattern_slice);
             defer opt.deinit();
 
             switch (opt) {
@@ -1208,11 +1279,11 @@ fn globBraceExpand(allocator: std.mem.Allocator, pattern: []const u8, flags: Zlo
         // Copy each path's bytes into the shared buffer, then release the
         // sub-glob's result set.
         if (temp_pzlob.zlo_pathc > 0) {
+            defer globfreeInternal(allocator, &temp_pzlob);
             for (0..temp_pzlob.zlo_pathc) |i| {
                 const path_ptr: [*]const u8 = @ptrCast(temp_pzlob.zlo_pathv[i]);
                 try all_results.appendPath(path_ptr[0..temp_pzlob.zlo_pathlen[i]]);
             }
-            globfreeInternal(allocator, &temp_pzlob);
         }
     }
 
@@ -1223,15 +1294,7 @@ fn globBraceExpand(allocator: std.mem.Allocator, pattern: []const u8, flags: Zlo
         return null;
     }
 
-    const count = all_results.len();
-
-    try all_results.emit(0, pzlob);
-
-    // Sort using pre-computed lengths - no strlen() calls!
-    if (!flags.nosort) {
-        sorting.sortPaths(@ptrCast(pzlob.zlo_pathv), pzlob.zlo_pathlen, count);
-    }
-    return;
+    return finalizeResults(allocator, &all_results, flags, pzlob, false);
 }
 
 const RecursivePattern = struct {
@@ -1281,6 +1344,21 @@ inline fn matchWithAlternativesPrecomputed(name: []const u8, contexts: []const P
         }
     }
     return false;
+}
+
+fn literalDirectory(buf: []u8, components: []const brace_optimizer.BracedComponent, absolute: bool) ?[]const u8 {
+    var end: usize = 0;
+    for (components, 0..) |comp, i| {
+        if (absolute or i != 0) {
+            if (end == buf.len) return null;
+            buf[end] = '/';
+            end += 1;
+        }
+        if (comp.text.len >= buf.len - end) return null;
+        @memcpy(buf[end..][0..comp.text.len], comp.text);
+        end += comp.text.len;
+    }
+    return buf[0..end];
 }
 
 fn globRecursive(allocator: std.mem.Allocator, pattern: []const u8, dirname: []const u8, flags: ZlobFlags, errfunc: zlob_errfunc_t, pzlob: *zlob_t, directories_only: bool, brace_parsed: ?*const brace_optimizer.BracedPattern, gitignore_filter: ?*GitIgnore, io: Io, base_dir: ?std.Io.Dir, fs_provider: walker.AltFs) !?void {
@@ -1337,26 +1415,7 @@ fn globRecursive(allocator: std.mem.Allocator, pattern: []const u8, dirname: []c
             }
 
             if (literal_prefix_end > 0) {
-                var path_len: usize = 0;
-                const is_absolute = dirname.len > 0 and dirname[0] == '/';
-
-                // For absolute paths, restore the leading "/"
-                if (is_absolute) {
-                    start_dir_buf[0] = '/';
-                    path_len = 1;
-                }
-
-                for (parsed.components[0..literal_prefix_end], 0..) |comp, i| {
-                    if (i > 0 or (i == 0 and is_absolute)) {
-                        if (path_len > 1 or (path_len == 1 and !is_absolute)) {
-                            start_dir_buf[path_len] = '/';
-                            path_len += 1;
-                        }
-                    }
-                    @memcpy(start_dir_buf[path_len..][0..comp.text.len], comp.text);
-                    path_len += comp.text.len;
-                }
-                start_dir = start_dir_buf[0..path_len];
+                start_dir = literalDirectory(&start_dir_buf, parsed.components[0..literal_prefix_end], mem.startsWith(u8, dirname, "/")) orelse return null;
             } else {
                 // No literal prefix - braces start immediately (e.g., "{src,lib}/**/*.rs")
                 // Start from "." and use pre_ds_components to match braced dirs
@@ -1455,6 +1514,15 @@ fn globRecursive(allocator: std.mem.Allocator, pattern: []const u8, dirname: []c
     var all_results = ResultsList.initWithCapacity(allocator, 8192) catch ResultsList.init(allocator);
     defer all_results.deinit();
 
+    // A single walk can emit results already in strcmp order (sorted DFS),
+    // replacing the global sort in finalizeResults. Braced prefixes run
+    // several walks whose sets interleave, so they keep the global sort.
+    // Under follow_symlinks the visited-set cycle check makes the result set
+    // depend on traversal order (which alias of a shared target dir wins), so
+    // keep the unsorted walk there to preserve the exact same set.
+    var walk_sorted = pre_ds_count == 0 and !flags.nosort and !flags.follow_symlinks and
+        walker.DefaultWalker.supports_sorted;
+
     // Handle pre-doublestar components (braces BEFORE **)
     // e.g., "{src,lib}/**/*.rs" - need to find matching dirs first, then recurse into each
     if (pre_ds_count > 0) {
@@ -1473,9 +1541,15 @@ fn globRecursive(allocator: std.mem.Allocator, pattern: []const u8, dirname: []c
             base_dir,
             fs_provider,
         );
+    } else if (flags.parallel and !flags.follow_symlinks and base_dir == null and !fs_provider.isAltDirFunc() and
+        try globRecursiveWalkParallel(allocator, &rec_pattern, start_dir, flags, &all_results, &info, errfunc))
+    {
+        // ZLOB_PARALLEL: the parallel walker filled all_results in worker
+        // completion order; finalizeResults sorts it like any unsorted walk.
+        walk_sorted = false;
     } else {
         // Use unified walker for both simple (**/*.txt) and complex (**/foo/*.txt) patterns
-        try globRecursiveWalk(allocator, &rec_pattern, start_dir, flags, &all_results, &info, errfunc, io, base_dir, fs_provider);
+        try globRecursiveWalk(allocator, &rec_pattern, start_dir, flags, &all_results, &info, errfunc, io, base_dir, fs_provider, walk_sorted);
     }
 
     if (all_results.len() == 0) {
@@ -1483,7 +1557,7 @@ fn globRecursive(allocator: std.mem.Allocator, pattern: []const u8, dirname: []c
     }
 
     // Note: sorting is now handled inside finalizeResults using pre-computed lengths
-    return finalizeResults(allocator, &all_results, flags, pzlob);
+    return finalizeResults(allocator, &all_results, flags, pzlob, walk_sorted);
 }
 
 /// Handle non-recursive patterns with braced directory components
@@ -1544,26 +1618,7 @@ fn globWithBracedComponents(
         parsed.components[0].text[1] == ':';
 
     if (literal_prefix_end > 0) {
-        var path_len: usize = 0;
-
-        // For POSIX-style absolute paths, start with "/".
-        // Drive-letter Windows absolutes preserve the drive prefix as-is.
-        if (info.is_absolute and !has_drive_letter) {
-            start_dir_buf[0] = '/';
-            path_len = 1;
-        }
-
-        for (parsed.components[0..literal_prefix_end], 0..) |comp, i| {
-            if (i > 0 or (i == 0 and info.is_absolute and !has_drive_letter)) {
-                if (path_len > 1 or (path_len == 1 and !info.is_absolute)) {
-                    start_dir_buf[path_len] = '/';
-                    path_len += 1;
-                }
-            }
-            @memcpy(start_dir_buf[path_len..][0..comp.text.len], comp.text);
-            path_len += comp.text.len;
-        }
-        start_dir = start_dir_buf[0..path_len];
+        start_dir = literalDirectory(&start_dir_buf, parsed.components[0..literal_prefix_end], info.is_absolute and !has_drive_letter) orelse return null;
         start_component_idx = literal_prefix_end;
     } else if (info.is_absolute and !has_drive_letter) {
         // No literal prefix but POSIX-absolute path - start from "/".
@@ -1576,7 +1631,7 @@ fn globWithBracedComponents(
         const root = base_dir orelse std.Io.Dir.cwd();
         _ = root.statFile(io, start_dir, .{}) catch return null;
         try all_results.appendPath(start_dir);
-        return finalizeResults(allocator, &all_results, flags, pzlob);
+        return finalizeResults(allocator, &all_results, flags, pzlob, false);
     }
 
     // Convert remaining BracedComponents to ComponentMatcher format
@@ -1612,7 +1667,7 @@ fn globWithBracedComponents(
     }
 
     // Note: sorting is now handled inside finalizeResults using pre-computed lengths
-    return finalizeResults(allocator, &all_results, flags, pzlob);
+    return finalizeResults(allocator, &all_results, flags, pzlob, false);
 }
 
 const BracedComponentMatcher = struct {
@@ -1701,20 +1756,21 @@ fn walkBracedComponents(
     const opened = walker.DirIterator.openHandledInto(&iter, io, current_dir, base_dir, hidden_config, fs_provider, .{
         .err_callback = errfunc,
         .abort_on_error = flags.err,
+        // See expandWildcardComponents: a DT_UNKNOWN parent entry may be a file.
+        .ignore_not_dir = true,
     }) catch return error.Aborted;
     if (!opened) return;
     defer iter.close();
 
     while (iter.next()) |entry| {
         // Note: Hidden file filtering is now done at iterator level
-        if (!is_final and entry.kind != .directory) continue;
+        if (!is_final and entry.kind != .directory and entry.kind != .unknown) continue;
 
         if (matcher.matchesWithFlags(entry.name, flags.extglob)) {
             if (is_final and directories_only and entry.kind != .directory) continue;
 
             var path_buf: [4096]u8 = undefined;
-            const subpath = buildPathInBuffer(&path_buf, current_dir, entry.name);
-            if (subpath.len >= 4096) continue;
+            const subpath = buildPathInBuffer(&path_buf, current_dir, entry.name) orelse continue;
 
             try walkBracedComponents(
                 allocator,
@@ -1751,8 +1807,9 @@ fn globRecursiveWithBracedPrefix(
 ) !void {
     // If we've matched all pre-doublestar components, start the recursive walk
     if (component_idx >= pre_ds_components.len) {
-        // Use unified walker for both simple and complex patterns
-        try globRecursiveWalk(allocator, rec_pattern, current_dir, flags, results, info, errfunc, io, base_dir, fs_provider);
+        // Use unified walker for both simple and complex patterns. The merged
+        // result set is sorted globally afterwards, so walk unsorted.
+        try globRecursiveWalk(allocator, rec_pattern, current_dir, flags, results, info, errfunc, io, base_dir, fs_provider, false);
         return;
     }
 
@@ -1785,8 +1842,7 @@ fn globRecursiveWithBracedPrefix(
 
         if (matcher.matchesWithFlags(entry.name, flags.extglob)) {
             var path_buf: [4096]u8 = undefined;
-            const subdir = buildPathInBuffer(&path_buf, current_dir, entry.name);
-            if (subdir.len >= 4096) continue;
+            const subdir = buildPathInBuffer(&path_buf, current_dir, entry.name) orelse continue;
 
             try globRecursiveWithBracedPrefix(
                 allocator,
@@ -1807,9 +1863,13 @@ fn globRecursiveWithBracedPrefix(
     }
 }
 
-fn finalizeResults(allocator: std.mem.Allocator, results: *ResultsList, flags: ZlobFlags, pzlob: *zlob_t) !?void {
+/// `presorted`: the results already arrive in strcmp order (a sorted walk),
+/// so the global sort is skipped. Only the new set is ever sorted here, so
+/// this is safe under ZLOB_APPEND too.
+fn finalizeResults(allocator: std.mem.Allocator, results: *ResultsList, flags: ZlobFlags, pzlob: *zlob_t, presorted: bool) !?void {
     const offs = dooffsSlots(flags, pzlob);
     const new_count = results.len();
+    const need_sort = !flags.nosort and !presorted;
 
     // ZLOB_APPEND - merge with existing results. The emit format keeps all
     // owned strings in one buffer, so import the old set's bytes then the new
@@ -1821,7 +1881,7 @@ fn finalizeResults(allocator: std.mem.Allocator, results: *ResultsList, flags: Z
         defer combined.deinit();
 
         for (0..old_count) |i| {
-            const path_ptr: [*]const u8 = @ptrCast(pzlob.zlo_pathv[offs + i]);
+            const path_ptr: [*]const u8 = @ptrCast(pzlob.zlo_pathv[pzlob.zlo_offs + i]);
             try combined.appendPath(path_ptr[0..pzlob.zlo_pathlen[i]]);
         }
         for (0..new_count) |i| {
@@ -1834,7 +1894,7 @@ fn finalizeResults(allocator: std.mem.Allocator, results: *ResultsList, flags: Z
 
         try combined.emit(offs, pzlob);
 
-        if (!flags.nosort and new_count > 0) {
+        if (need_sort and new_count > 0) {
             sorting.sortPaths(@ptrCast(pzlob.zlo_pathv + offs + old_count), pzlob.zlo_pathlen + old_count, new_count);
         }
         return;
@@ -1842,7 +1902,7 @@ fn finalizeResults(allocator: std.mem.Allocator, results: *ResultsList, flags: Z
 
     try results.emit(offs, pzlob);
 
-    if (!flags.nosort) {
+    if (need_sort) {
         sorting.sortPaths(@ptrCast(pzlob.zlo_pathv + offs), pzlob.zlo_pathlen, new_count);
     }
     return;
@@ -1859,6 +1919,7 @@ fn globRecursiveWalk(
     io: Io,
     base_dir: ?std.Io.Dir,
     fs_provider: walker.AltFs,
+    sorted: bool,
 ) !void {
     const has_dir_components = rec_pattern.dir_components.len > 0;
 
@@ -1903,6 +1964,10 @@ fn globRecursiveWalk(
         .hidden = hidden_config,
         .follow_symlinks = flags.follow_symlinks,
         .fs = fs_provider,
+        // Sorted DFS: results come out in strcmp order of the full paths the
+        // loop below builds (constant start_dir prefix, '/' mark on dirs).
+        .sorted = sorted,
+        .sort_marks_dirs = flags.mark,
     };
 
     if (rec_pattern.gitignore_filter) |gi| {
@@ -1924,6 +1989,41 @@ fn globRecursiveWalk(
 
     // Determine if we need to prepend start_dir to paths
     const use_dirname = start_dir.len > 0 and !mem.eql(u8, start_dir, ".");
+
+    // Fast path for the common "**/<file pattern>" shape: no dir_components
+    // to check against the parent path, no gitignore, files only. The walker
+    // offers each basename straight out of its dirent buffer and only a match
+    // gets a path assembled, directly in the results' byte buffer. Everything
+    // else goes through the generic next() loop below.
+    if (!has_dir_components and rec_pattern.gitignore_filter == null and !info.directories_only) {
+        const prefix: []const u8 = if (use_dirname) start_dir else "";
+        const plain_suffix = rec_pattern.file_pattern_contexts == null and
+            rec_pattern.file_alternatives == null and
+            !file_pattern_is_extglob and
+            pattern_ctx.single_suffix_matcher != null;
+        if (plain_suffix) {
+            // "*.c" and friends: the whole predicate inlines to a tail compare.
+            var sink = RecursiveSuffixSink{
+                .results = results,
+                .prefix = prefix,
+                .matcher = pattern_ctx.single_suffix_matcher.?,
+            };
+            try dir_walker.walkInto(&sink);
+        } else {
+            var sink = RecursiveMatchSink{
+                .results = results,
+                .prefix = prefix,
+                .rec_pattern = rec_pattern,
+                .pattern_ctx = &pattern_ctx,
+                .enable_extglob = enable_extglob,
+                .file_pattern_is_extglob = file_pattern_is_extglob,
+                .file_alt_extglob_mask = file_alt_extglob_mask,
+            };
+            try dir_walker.walkInto(&sink);
+        }
+        return;
+    }
+
     while (dir_walker.next() catch null) |entry| {
         const is_dir = entry.kind == .directory;
         if (is_dir and !info.directories_only) continue;
@@ -1948,20 +2048,14 @@ fn globRecursiveWalk(
             }
         }
 
-        const matches = if (rec_pattern.file_pattern_contexts) |contexts| blk: {
-            if (enable_extglob and rec_pattern.file_alternatives != null) {
-                break :blk matchWithAlternativesPrecomputedExtglob(entry.basename, rec_pattern.file_alternatives.?, contexts, file_alt_extglob_mask);
-            }
-            const multi_suffix_ptr = if (rec_pattern.multi_suffix_matcher) |*ms| ms else null;
-            break :blk matchWithAlternativesPrecomputed(entry.basename, contexts, multi_suffix_ptr);
-        } else if (rec_pattern.file_alternatives) |alts|
-            matchWithAlternativesExtglob(entry.basename, alts, enable_extglob)
-        else if (file_pattern_is_extglob) blk: {
-            break :blk fnmatch_impl.matchExtglob(rec_pattern.file_pattern, entry.basename);
-        } else if (pattern_ctx.single_suffix_matcher) |sufxi_matcher|
-            sufxi_matcher.matchSuffix(entry.basename)
-        else
-            fnmatch_impl.fnmatchWithContext(&pattern_ctx, entry.basename, .{});
+        const matches = matchRecursiveBasename(
+            entry.basename,
+            rec_pattern,
+            &pattern_ctx,
+            enable_extglob,
+            file_pattern_is_extglob,
+            file_alt_extglob_mask,
+        );
 
         if (matches) {
             if (info.directories_only and !is_dir) continue;
@@ -1986,6 +2080,340 @@ fn globRecursiveWalk(
             }
         }
     }
+}
+
+/// The file-pattern chain of globRecursiveWalk, shared by its generic loop
+/// and RecursiveMatchSink so the two cannot drift apart.
+inline fn matchRecursiveBasename(
+    name: []const u8,
+    rec_pattern: *const RecursivePattern,
+    pattern_ctx: *const PatternContext,
+    enable_extglob: bool,
+    file_pattern_is_extglob: bool,
+    file_alt_extglob_mask: u64,
+) bool {
+    if (rec_pattern.file_pattern_contexts) |contexts| {
+        if (enable_extglob and rec_pattern.file_alternatives != null) {
+            return matchWithAlternativesPrecomputedExtglob(name, rec_pattern.file_alternatives.?, contexts, file_alt_extglob_mask);
+        }
+        const multi_suffix_ptr = if (rec_pattern.multi_suffix_matcher) |*ms| ms else null;
+        return matchWithAlternativesPrecomputed(name, contexts, multi_suffix_ptr);
+    }
+    if (rec_pattern.file_alternatives) |alts| {
+        return matchWithAlternativesExtglob(name, alts, enable_extglob);
+    }
+    if (file_pattern_is_extglob) {
+        return fnmatch_impl.matchExtglob(rec_pattern.file_pattern, name);
+    }
+    if (pattern_ctx.single_suffix_matcher) |*sufxi_matcher| {
+        return sufxi_matcher.matchSuffix(name);
+    }
+    return fnmatch_impl.fnmatchWithContext(pattern_ctx, name, .{});
+}
+
+/// Write "<prefix>/<dir_rel>/<name>" (omitting empty parts) into `results`.
+/// The walker's sink contract hands us the parent path and the basename
+/// separately, so the full path is assembled once, in its final place.
+inline fn emitRecursiveMatch(results: *ResultsList, prefix: []const u8, dir_rel: []const u8, name: []const u8) Allocator.Error!void {
+    const prefix_part = prefix.len + @intFromBool(prefix.len > 0);
+    const dir_part = dir_rel.len + @intFromBool(dir_rel.len > 0);
+    const dst = try results.addPath(prefix_part + dir_part + name.len);
+    if (prefix.len > 0) {
+        @memcpy(dst[0..prefix.len], prefix);
+        dst[prefix.len] = '/';
+    }
+    if (dir_rel.len > 0) {
+        @memcpy(dst[prefix_part..][0..dir_rel.len], dir_rel);
+        dst[prefix_part + dir_rel.len] = '/';
+    }
+    @memcpy(dst[prefix_part + dir_part ..][0..name.len], name);
+}
+
+/// walkInto sink for "**/*.ext": the predicate is one tail compare.
+const RecursiveSuffixSink = struct {
+    results: *ResultsList,
+    prefix: []const u8,
+    matcher: suffix_match.SingleSuffixMatcher,
+
+    pub inline fn wantFile(self: *const RecursiveSuffixSink, name: []const u8, _: walker.EntryKind) bool {
+        return self.matcher.matchSuffix(name);
+    }
+
+    pub inline fn emitFile(self: *RecursiveSuffixSink, dir_rel: []const u8, name: []const u8) Allocator.Error!void {
+        return emitRecursiveMatch(self.results, self.prefix, dir_rel, name);
+    }
+};
+
+/// walkInto sink for every other file pattern of a "**/<pattern>" glob.
+const RecursiveMatchSink = struct {
+    results: *ResultsList,
+    prefix: []const u8,
+    rec_pattern: *const RecursivePattern,
+    pattern_ctx: *const PatternContext,
+    enable_extglob: bool,
+    file_pattern_is_extglob: bool,
+    file_alt_extglob_mask: u64,
+
+    pub inline fn wantFile(self: *const RecursiveMatchSink, name: []const u8, _: walker.EntryKind) bool {
+        return matchRecursiveBasename(
+            name,
+            self.rec_pattern,
+            self.pattern_ctx,
+            self.enable_extglob,
+            self.file_pattern_is_extglob,
+            self.file_alt_extglob_mask,
+        );
+    }
+
+    pub inline fn emitFile(self: *RecursiveMatchSink, dir_rel: []const u8, name: []const u8) Allocator.Error!void {
+        return emitRecursiveMatch(self.results, self.prefix, dir_rel, name);
+    }
+};
+
+// ============================================================================
+// ZLOB_PARALLEL: recursive `**` globs over the parallel walker
+// ============================================================================
+
+/// Worker threads used by ZLOB_PARALLEL recursive globs. Four is the
+/// break-even-safe default: on the kernel tree t4 is never slower than t1
+/// above ~2k entries while t16 loses below ~4k. 0 = walker default (CPU
+/// count, capped at 16). macOS caps every count at 8, see
+/// `walk.effectiveThreads`.
+var glob_parallel_threads: u16 = 4;
+
+pub fn setGlobParallelThreads(n: u16) void {
+    @atomicStore(u16, &glob_parallel_threads, n, .monotonic);
+}
+
+fn getGlobParallelThreads() u16 {
+    return @atomicLoad(u16, &glob_parallel_threads, .monotonic);
+}
+
+/// A C errfunc carries no context, so a parallel walk can't hand each worker
+/// a per-call closure. Instead one process-wide slot holds the errfunc of the
+/// parallel glob in flight and a trampoline serializes calls through a mutex.
+/// A second concurrent parallel glob that also needs an errfunc simply takes
+/// the serial path (see `acquireParallelErrfunc`).
+var par_errfunc_mutex: std.Io.Mutex = .init;
+var par_errfunc_slot = std.atomic.Value(usize).init(0);
+
+inline fn parErrfuncIo() std.Io {
+    return std.Io.Threaded.global_single_threaded.io();
+}
+
+fn parallelErrfuncTrampoline(epath: [*:0]const u8, eerrno: c_int) callconv(.c) c_int {
+    par_errfunc_mutex.lockUncancelable(parErrfuncIo());
+    defer par_errfunc_mutex.unlock(parErrfuncIo());
+    const raw = par_errfunc_slot.load(.acquire);
+    if (raw == 0) return 0;
+    const cb: walker.ErrCallbackFn = @ptrFromInt(raw);
+    return cb(epath, eerrno);
+}
+
+/// Returns false when the slot is busy (another parallel glob with an errfunc
+/// is running); the caller then falls back to the serial walker.
+fn acquireParallelErrfunc(errfunc: zlob_errfunc_t) bool {
+    const cb = errfunc orelse return true;
+    return par_errfunc_slot.cmpxchgStrong(0, @intFromPtr(cb), .acq_rel, .acquire) == null;
+}
+
+fn releaseParallelErrfunc(errfunc: zlob_errfunc_t) void {
+    if (errfunc == null) return;
+    // Take the mutex so a trampoline call already past its load can't run
+    // the errfunc after we return to the caller.
+    par_errfunc_mutex.lockUncancelable(parErrfuncIo());
+    defer par_errfunc_mutex.unlock(parErrfuncIo());
+    par_errfunc_slot.store(0, .release);
+}
+
+const ParallelGlobSink = struct {
+    lists: []ResultsList,
+    failed: []bool,
+    rec_pattern: *const RecursivePattern,
+    info: *const PatternInfo,
+    pattern_ctx: PatternContext,
+    dir_contexts: []const PatternContext,
+    start_dir: []const u8,
+    use_dirname: bool,
+    enable_extglob: bool,
+    file_pattern_is_extglob: bool,
+    file_alt_extglob_mask: u64,
+    mark: bool,
+
+    fn visit(ctx: ?*anyopaque, entry: *const walk.Entry) walk.VisitAction {
+        const self: *ParallelGlobSink = @ptrCast(@alignCast(ctx.?));
+        const rec_pattern = self.rec_pattern;
+        const is_dir = entry.kind == .directory;
+        const rel_path = entry.relativePath();
+        const basename = entry.basename();
+
+        const filter = rec_pattern.gitignore_filter;
+        if (is_dir and filter != null and filter.?.checkInode(rel_path, basename, true) == true) return .skip_dir;
+        if (is_dir != self.info.directories_only) return .cont;
+
+        if (rec_pattern.dir_components.len > 0) {
+            const last_slash = mem.lastIndexOf(u8, rel_path, "/") orelse return .cont;
+            const parent_path = rel_path[0..last_slash];
+            if (!matchDirComponents(parent_path, rec_pattern.dir_components, rec_pattern.dir_component_alternatives, self.dir_contexts, self.enable_extglob)) {
+                return .cont;
+            }
+        }
+
+        const matches = matchRecursiveBasename(
+            basename,
+            rec_pattern,
+            &self.pattern_ctx,
+            self.enable_extglob,
+            self.file_pattern_is_extglob,
+            self.file_alt_extglob_mask,
+        );
+        if (!matches) return .cont;
+        if (!is_dir and filter != null and filter.?.checkInode(rel_path, basename, false) == true) return .cont;
+
+        const needs_mark = self.mark and is_dir;
+        const base_path_len = if (self.use_dirname) self.start_dir.len + 1 + rel_path.len else rel_path.len;
+        const alloc_len = if (needs_mark) base_path_len + 1 else base_path_len;
+
+        const list = &self.lists[entry.worker_id];
+        const path_buf = list.addPath(alloc_len) catch {
+            self.failed[entry.worker_id] = true;
+            return .stop;
+        };
+        if (self.use_dirname) {
+            @memcpy(path_buf[0..self.start_dir.len], self.start_dir);
+            path_buf[self.start_dir.len] = '/';
+            @memcpy(path_buf[self.start_dir.len + 1 ..][0..rel_path.len], rel_path);
+        } else {
+            @memcpy(path_buf[0..rel_path.len], rel_path);
+        }
+        if (needs_mark) path_buf[base_path_len] = '/';
+        return .cont;
+    }
+};
+
+/// ZLOB_PARALLEL path of `globRecursiveWalk`: same per-entry matching, but the
+/// tree is enumerated by the work-stealing parallel walker (`walk.run`) and
+/// each worker appends into its own ResultsList (no locking); the lists are
+/// concatenated into `results` afterwards. Returns false (without touching
+/// `results`) when the parallel path can't be used and the caller should run
+/// the serial walker instead.
+fn globRecursiveWalkParallel(
+    allocator: std.mem.Allocator,
+    rec_pattern: *const RecursivePattern,
+    start_dir: []const u8,
+    flags: ZlobFlags,
+    results: *ResultsList,
+    info: *const PatternInfo,
+    errfunc: zlob_errfunc_t,
+) !bool {
+    const has_dir_components = rec_pattern.dir_components.len > 0;
+    const pattern_ctx = PatternContext.init(rec_pattern.file_pattern);
+    const enable_extglob = flags.extglob;
+
+    var dir_component_contexts: [32]PatternContext = undefined;
+    if (has_dir_components) {
+        for (rec_pattern.dir_components, 0..) |comp, i| {
+            dir_component_contexts[i] = PatternContext.init(comp);
+        }
+    }
+
+    var pattern_wants_hidden = pattern_ctx.starts_with_dot;
+    if (has_dir_components and !pattern_wants_hidden) {
+        for (rec_pattern.dir_components) |comp| {
+            if (comp.len > 0 and comp[0] == '.') {
+                pattern_wants_hidden = true;
+                break;
+            }
+        }
+    }
+
+    const opts = walk.Options{
+        .threads = getGlobParallelThreads(),
+        // Same limit as the serial walker's WalkerConfig.max_depth default, so
+        // both paths report identical sets on trees deeper than that. The
+        // serial walker lists directories at depth <= max_depth (so entries
+        // up to max_depth + 1); the parallel one lists at entry depth <
+        // max_depth. Hence the +1.
+        .max_depth = walker.WalkerConfig.default_max_depth + 1,
+        .include_hidden = flags.period or pattern_wants_hidden,
+        .respect_git = false,
+        .skip_git_dir = false,
+        // The visitor needs to see ignored directories so it can prune them.
+        .report_dirs = info.directories_only or rec_pattern.gitignore_filter != null,
+        .pattern = null,
+        .err_callback = if (errfunc != null) &parallelErrfuncTrampoline else null,
+        .abort_on_error = flags.err,
+    };
+    const n_workers = walk.effectiveThreads(&opts);
+    // A single worker only adds the walker's thread/merge overhead on top of
+    // the serial walk (measured +6.7% at t1); let the caller run serially.
+    if (n_workers <= 1) return false;
+
+    if (!acquireParallelErrfunc(errfunc)) return false;
+    defer releaseParallelErrfunc(errfunc);
+
+    const lists = try allocator.alloc(ResultsList, n_workers);
+    defer allocator.free(lists);
+    for (lists) |*l| l.* = ResultsList.init(allocator);
+    defer for (lists) |*l| l.deinit();
+    const failed = try allocator.alloc(bool, n_workers);
+    defer allocator.free(failed);
+    @memset(failed, false);
+
+    var sink = ParallelGlobSink{
+        .lists = lists,
+        .failed = failed,
+        .rec_pattern = rec_pattern,
+        .info = info,
+        .pattern_ctx = pattern_ctx,
+        .dir_contexts = dir_component_contexts[0..rec_pattern.dir_components.len],
+        .start_dir = start_dir,
+        .use_dirname = start_dir.len > 0 and !mem.eql(u8, start_dir, "."),
+        .enable_extglob = enable_extglob,
+        .file_pattern_is_extglob = enable_extglob and fnmatch_impl.containsExtglob(rec_pattern.file_pattern),
+        .file_alt_extglob_mask = if (enable_extglob) altExtglobMask(rec_pattern.file_alternatives) else 0,
+        .mark = flags.mark,
+    };
+
+    // The serial walker's root is start_dir (or cwd when empty/"."); the
+    // parallel walker takes "" for cwd and joins root + "/" + rel itself.
+    const root: []const u8 = if (sink.use_dirname) start_dir else "";
+    const rules = walk.run(allocator, root, opts, .{ .context = @ptrCast(&sink), .visit = &ParallelGlobSink.visit }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        // Serial path maps every walker failure to Aborted (only reachable
+        // with ZLOB_ERR / a non-zero errfunc return).
+        else => return error.Aborted,
+    };
+    rules.deinit();
+    allocator.destroy(rules);
+
+    for (failed) |f| if (f) return error.OutOfMemory;
+
+    var total_count: usize = 0;
+    var total_bytes: usize = 0;
+    var non_empty: usize = 0;
+    var last_non_empty: usize = 0;
+    for (lists, 0..) |*l, i| {
+        if (l.count == 0) continue;
+        non_empty += 1;
+        last_non_empty = i;
+        total_count += l.count;
+        total_bytes += l.bytes.items.len;
+    }
+    if (total_count == 0) return true;
+
+    if (non_empty == 1 and results.count == 0) {
+        // Single producer (t1 or a shallow tree): adopt its list outright.
+        results.deinit();
+        results.* = lists[last_non_empty];
+        lists[last_non_empty] = ResultsList.init(allocator);
+        return true;
+    }
+
+    if (results.count + total_count > results.capacity) try results.grow(results.count + total_count);
+    try results.bytes.ensureUnusedCapacity(allocator, total_bytes);
+    for (lists) |*l| try results.appendAll(l);
+    return true;
 }
 
 fn matchDirComponents(
@@ -2096,6 +2524,9 @@ fn globInSingleDirWithFnmatch(allocator: std.mem.Allocator, pattern: []const u8,
     const opened = walker.DirIterator.openHandledInto(&iter, io, dirname, base_dir, hidden_config, fs_provider, .{
         .err_callback = errfunc,
         .abort_on_error = flags.err,
+        // "file/*" is a plain non-match for glibc (ENOTDIR from opendir is
+        // ignored in glob_in_dir), not a read error.
+        .ignore_not_dir = true,
     }) catch return error.Aborted;
     if (!opened) return null;
     defer iter.close();
@@ -2172,7 +2603,7 @@ fn globInSingleDirWithFnmatch(allocator: std.mem.Allocator, pattern: []const u8,
         return null;
     }
 
-    return finalizeResults(allocator, &names, flags, pzlob);
+    return finalizeResults(allocator, &names, flags, pzlob, false);
 }
 
 /// Result of a glob operation containing matched paths.
@@ -2232,7 +2663,7 @@ pub const ZlobResults = struct {
     pub fn get(self: *const ZlobResults, i: usize) []const u8 {
         return switch (self.source) {
             .zlob => |pzlob| {
-                const c_path: [*]const u8 = @ptrCast(pzlob.zlo_pathv[i]);
+                const c_path: [*]const u8 = @ptrCast(pzlob.zlo_pathv[pzlob.zlo_offs + i]);
                 const path_len = pzlob.zlo_pathlen[i];
                 return c_path[0..path_len];
             },

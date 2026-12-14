@@ -7,9 +7,7 @@ const mem = std.mem;
 const ZlobFlags = zlob_flags.ZlobFlags;
 const pattern_context = zlob_impl.pattern_context;
 
-const c_zlob = @cImport({
-    @cInclude("zlob.h");
-});
+const c_zlob = @import("zlob_header");
 
 // zig just added a ton of bullshit to the default std options which causes
 // a lot of different behavior changes for the standard C library this is
@@ -69,9 +67,13 @@ pub export fn zlobfree(pzlob: *zlob_t) callconv(.c) void {
     zlob_impl.globfreeInternal(allocator, pzlob);
 }
 
+/// Worker threads for ZLOB_PARALLEL recursive globs (default 4; 0 = CPU count, capped).
+pub export fn zlob_set_threads(threads: c_uint) callconv(.c) void {
+    zlob_impl.setGlobParallelThreads(@intCast(@min(threads, 1024)));
+}
+
 /// Glob within a specific base directory.
 /// base_path must be an absolute path (starts with '/'), otherwise returns zlob_flags.ZLOB_ABORTED.
-/// This is the C-compatible version of globAt().
 pub export fn zlob_at(
     base_path: [*:0]const u8,
     pattern: [*:0]const u8,
@@ -184,7 +186,7 @@ fn finalizeNoMatch(pattern: []const u8, nocheck: bool, pzlob: *zlob_t) c_int {
     // OWNS_STRINGS result.
     // Reserves no leading slots: the match-paths API does not support
     // ZLOB_DOOFFS, and finalizeSharedSliceResult likewise zeroes zlo_offs.
-    zlob_impl.ResultsList.emitSingle(allocator, pzlob, 0, pattern, false) catch return zlob_flags.ZLOB_NOSPACE;
+    zlob_impl.ResultsList.emitSingle(allocator, pzlob, .{}, pattern, false) catch return zlob_flags.ZLOB_NOSPACE;
     pzlob.zlo_offs = 0;
     return 0;
 }
@@ -213,7 +215,7 @@ pub export fn zlob_match_paths(
     chunkedMatchFromCStr(.slices, &compiled, paths, path_count, 0, zflags, &matches) catch
         return zlob_flags.ZLOB_NOSPACE;
 
-    if (matches.items.len == 0) return finalizeNoMatch(compiled.pattern_storage, zflags.nocheck, pzlob);
+    if (matches.items.len == 0) return finalizeNoMatch(pattern_slice, zflags.nocheck, pzlob);
 
     if (!zflags.nosort) compiled_pattern.sortPathSlices(matches.items);
 
@@ -241,33 +243,7 @@ pub export fn zlob_match_paths_slice(
     };
     defer results.deinit();
 
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+    return finalizeSliceResult(&results, pzlob);
 }
 
 /// Match paths against a glob pattern relative to a base directory (C string version).
@@ -297,7 +273,7 @@ pub export fn zlob_match_paths_at(
     chunkedMatchFromCStr(.slices, &compiled, paths, path_count, path_offset, zflags, &matches) catch
         return zlob_flags.ZLOB_NOSPACE;
 
-    if (matches.items.len == 0) return finalizeNoMatch(compiled.pattern_storage, zflags.nocheck, pzlob);
+    if (matches.items.len == 0) return finalizeNoMatch(pattern_slice, zflags.nocheck, pzlob);
 
     if (!zflags.nosort) compiled_pattern.sortPathSlices(matches.items);
 
@@ -327,33 +303,7 @@ pub export fn zlob_match_paths_at_slice(
     };
     defer results.deinit();
 
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+    return finalizeSliceResult(&results, pzlob);
 }
 
 /// Check if a pattern string contains any glob special characters.
@@ -597,34 +547,13 @@ pub export fn zlob_match_paths_indices_at_slice(
 
 // -------- Compiled-pattern batch APIs ------------------------------------
 
-fn finalizeCompiledSliceResult(results: *zlob_impl.ZlobResults, pzlob: *zlob_t) c_int {
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+fn finalizeSliceResult(results: *const zlob_impl.ZlobResults, pzlob: *zlob_t) c_int {
+    const paths = results.source.paths;
+    if (paths.items.len == 0) return zlob_flags.ZLOB_NOMATCH;
+    // Only NOCHECK synthesizes a string. The temporary Zig result frees it
+    // on return, so give the caller an owned copy instead of a dangling view.
+    if (paths.owns_strings) return finalizeNoMatch(paths.items[0], true, pzlob);
+    return finalizeSharedSliceResult(paths.items, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_slice(
@@ -645,7 +574,7 @@ pub export fn zlob_pattern_match_paths_slice(
     };
     defer results.deinit();
 
-    return finalizeCompiledSliceResult(&results, pzlob);
+    return finalizeSliceResult(&results, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_at_slice(
@@ -667,7 +596,7 @@ pub export fn zlob_pattern_match_paths_at_slice(
     };
     defer results.deinit();
 
-    return finalizeCompiledSliceResult(&results, pzlob);
+    return finalizeSliceResult(&results, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_indices_slice(
@@ -774,6 +703,11 @@ const ZLOB_WALK_NO_REPORT_DIRS: u32 = 1 << 3;
 const ZLOB_WALK_SORT: u32 = 1 << 4;
 const ZLOB_WALK_ABORT_ON_ERROR: u32 = 1 << 5;
 const ZLOB_WALK_KEEP_GIT_DIR: u32 = 1 << 6;
+const ZLOB_WALK_NO_GIT_EXCLUDE: u32 = 1 << 7;
+const ZLOB_WALK_NO_GIT_GLOBAL: u32 = 1 << 8;
+const ZLOB_WALK_GITIGNORE_PARENTS: u32 = 1 << 9;
+const ZLOB_WALK_SKIP_GITIGNORE: u32 = 1 << 10;
+const ZLOB_WALK_SKIP_DOT_IGNORE: u32 = 1 << 11;
 
 fn walkOptionsFromC(options: ?*const zlob_walk_options_t) walk.Options {
     const v: zlob_walk_options_t = if (options) |p| p.* else .{};
@@ -784,7 +718,12 @@ fn walkOptionsFromC(options: ?*const zlob_walk_options_t) walk.Options {
         .follow_symlinks = f & ZLOB_WALK_FOLLOW_SYMLINKS != 0,
         .include_hidden = f & ZLOB_WALK_SKIP_HIDDEN == 0,
         .respect_git = f & ZLOB_WALK_GITIGNORE != 0,
+        .gitignore_parents = f & ZLOB_WALK_GITIGNORE_PARENTS != 0,
         .skip_git_dir = f & ZLOB_WALK_KEEP_GIT_DIR == 0,
+        .git_exclude = f & ZLOB_WALK_NO_GIT_EXCLUDE == 0,
+        .git_global = f & ZLOB_WALK_NO_GIT_GLOBAL == 0,
+        .skip_gitignore = f & ZLOB_WALK_SKIP_GITIGNORE != 0,
+        .skip_dot_ignore = f & ZLOB_WALK_SKIP_DOT_IGNORE != 0,
         .report_dirs = f & ZLOB_WALK_NO_REPORT_DIRS == 0,
         .pattern = if (v.pattern) |p| mem.sliceTo(p, 0) else null,
         .pattern_flags = if (v.pattern_flags != 0)
@@ -800,11 +739,13 @@ fn walkOptionsFromC(options: ?*const zlob_walk_options_t) walk.Options {
 }
 
 inline fn fillCWalkEntry(out: *zlob_walk_entry_t, e: *const walk.Entry) void {
+    const no_meta = walk.Metadata{};
+    const m: *const walk.Metadata = e.meta orelse &no_meta;
     out.* = .{
         .path = @ptrCast(e.path.ptr),
         .path_len = e.path.len,
         .relative_offset = e.relative_offset,
-        .basename_offset = @intCast(e.path.len - e.basename.len),
+        .basename_offset = e.basename_offset,
         .kind = switch (e.kind) {
             .file => 1,
             .directory => 2,
@@ -813,17 +754,17 @@ inline fn fillCWalkEntry(out: *zlob_walk_entry_t, e: *const walk.Entry) void {
         },
         .depth = e.depth,
         .worker_id = e.worker_id,
-        .meta_valid = e.meta.valid.toInt(),
-        .size = e.meta.size,
-        .mtime_ns = e.meta.mtime_ns,
-        .atime_ns = e.meta.atime_ns,
-        .ctime_ns = e.meta.ctime_ns,
-        .btime_ns = e.meta.btime_ns,
-        .inode = e.meta.inode,
-        .nlink = e.meta.nlink,
-        .mode = e.meta.mode,
-        .uid = e.meta.uid,
-        .gid = e.meta.gid,
+        .meta_valid = m.valid.toInt(),
+        .size = m.size,
+        .mtime_ns = m.mtime_ns,
+        .atime_ns = m.atime_ns,
+        .ctime_ns = m.ctime_ns,
+        .btime_ns = m.btime_ns,
+        .inode = m.inode,
+        .nlink = m.nlink,
+        .mode = m.mode,
+        .uid = m.uid,
+        .gid = m.gid,
     };
 }
 
@@ -840,6 +781,16 @@ fn cWalkVisit(ctx: ?*anyopaque, entry: *const walk.Entry) walk.VisitAction {
         0 => .cont,
         1 => .skip_dir,
         else => .stop,
+    };
+}
+
+fn walkErrorCode(err: walk.WalkError) c_int {
+    return switch (err) {
+        error.Aborted => zlob_flags.ZLOB_ABORTED,
+        error.OutOfMemory => zlob_flags.ZLOB_NOSPACE,
+        error.ReadFailed => zlob_flags.ZLOB_READ_FAILED,
+        error.PermissionDenied => zlob_flags.ZLOB_PERMISSION_DENIED,
+        error.NameTooLong => zlob_flags.ZLOB_NAME_TOO_LONG,
     };
 }
 
@@ -860,28 +811,21 @@ pub export fn zlob_walk(
 
     const root_slice = mem.sliceTo(root, 0);
     var cctx = CWalkCtx{ .cb = cb, .user = ctx };
-    const rules = walk.run(allocator, root_slice, walkOptionsFromC(options), .{
-        .context = @ptrCast(&cctx),
-        .visit = cWalkVisit,
-    }) catch |err| return switch (err) {
-        error.Aborted => zlob_flags.ZLOB_ABORTED,
-        error.OutOfMemory => zlob_flags.ZLOB_NOSPACE,
-        error.ReadFailed => zlob_flags.ZLOB_READ_FAILED,
-        error.PermissionDenied => zlob_flags.ZLOB_PERMISSION_DENIED,
-        error.NameTooLong => zlob_flags.ZLOB_NAME_TOO_LONG,
-    };
+    const visitor: walk.Visitor = .{ .context = @ptrCast(&cctx), .visit = cWalkVisit };
+    const opts = walkOptionsFromC(options);
     if (out_rules) |slot| {
+        const rules = walk.run(allocator, root_slice, opts, visitor) catch |err| return walkErrorCode(err);
         slot.* = @ptrCast(rules);
     } else {
-        rules.deinit();
-        allocator.destroy(rules);
+        walk.visit(allocator, root_slice, opts, visitor) catch |err| return walkErrorCode(err);
     }
     return 0;
 }
 
-/// Worker count a walk with `options` would use (always >= 1). Every entry's
-/// `worker_id` is strictly below this bound, so it is the exact size for
-/// caller-side per-worker shards. NULL options = defaults.
+/// Size of the worker pool of a walk with `options` (always >= 1); a walk can
+/// start fewer threads. Every entry's `worker_id` is strictly below this
+/// bound, so it is the exact size for caller-side per-worker shards. NULL
+/// options = defaults.
 pub export fn zlob_walk_max_workers(options: ?*const zlob_walk_options_t) usize {
     const opts = walkOptionsFromC(options);
     return walk.effectiveThreads(&opts);
@@ -899,8 +843,24 @@ pub export fn zlob_ignore_rules_free(rules: ?*anyopaque) void {
     allocator.destroy(typed);
 }
 
+/// `collectAs` adapter: workers materialize `zlob_walk_entry_t` records
+/// directly into their shards, so the C result array is the walker's own
+/// merged array (no `Entry[]` kept alive, no second fill pass). Metadata is
+/// copied into the record, so the walker keeps no metadata array either.
+const CWalkAdapter = struct {
+    pub const Out = zlob_walk_entry_t;
+    pub const retain_meta = false;
+    pub const convert = fillCWalkEntry;
+    pub inline fn path(o: *const zlob_walk_entry_t) []const u8 {
+        return o.path[0..o.path_len];
+    }
+    pub inline fn relativePath(o: *const zlob_walk_entry_t) []const u8 {
+        return o.path[o.relative_offset..o.path_len];
+    }
+};
+
 const WalkResultHolder = struct {
-    results: walk.WalkerResult,
+    results: walk.CollectResult(zlob_walk_entry_t),
 };
 
 pub export fn zlob_walk_collect(
@@ -911,45 +871,20 @@ pub export fn zlob_walk_collect(
     out.* = .{ .entries = null, .count = 0, ._storage = null };
 
     const root_slice = mem.sliceTo(root, 0);
-    var results = walk.collect(allocator, root_slice, walkOptionsFromC(options)) catch |err|
-        return switch (err) {
-            error.Aborted => zlob_flags.ZLOB_ABORTED,
-            error.OutOfMemory => zlob_flags.ZLOB_NOSPACE,
-            error.ReadFailed => zlob_flags.ZLOB_READ_FAILED,
-            error.PermissionDenied => zlob_flags.ZLOB_PERMISSION_DENIED,
-            error.NameTooLong => zlob_flags.ZLOB_NAME_TOO_LONG,
-        };
+    var results = walk.collectAs(allocator, root_slice, walkOptionsFromC(options), CWalkAdapter) catch |err|
+        return walkErrorCode(err);
 
-    if (results.entries.len == 0) {
-        // Keep a holder even with no entries so the caller can still query the
-        // (always-retained) reusable ignore rules.
-        const holder = allocator.create(WalkResultHolder) catch {
-            results.deinit();
-            return zlob_flags.ZLOB_NOSPACE;
-        };
-        holder.* = .{ .results = results };
-        out.* = .{ .entries = null, .count = 0, ._storage = @ptrCast(holder) };
-        return 0;
-    }
-
+    // Keep a holder even with no entries so the caller can still query the
+    // (always-retained) reusable ignore rules.
     const holder = allocator.create(WalkResultHolder) catch {
         results.deinit();
         return zlob_flags.ZLOB_NOSPACE;
     };
     holder.* = .{ .results = results };
 
-    const centries = allocator.alloc(zlob_walk_entry_t, results.entries.len) catch {
-        holder.results.deinit();
-        allocator.destroy(holder);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-    for (holder.results.entries, centries) |*e, *ce| {
-        fillCWalkEntry(ce, e);
-    }
-
     out.* = .{
-        .entries = centries.ptr,
-        .count = centries.len,
+        .entries = if (results.entries.len == 0) null else results.entries.ptr,
+        .count = results.entries.len,
         ._storage = @ptrCast(holder),
     };
     return 0;
@@ -957,9 +892,7 @@ pub export fn zlob_walk_collect(
 
 pub export fn zlob_walk_result_free(result: ?*zlob_walk_result_t) void {
     const r = result orelse return;
-    if (r.entries) |entries| {
-        allocator.free(entries[0..r.count]);
-    }
+    // `entries` is owned by the holder's CollectResult (freed by its deinit).
     if (r._storage) |storage| {
         const holder: *WalkResultHolder = @ptrCast(@alignCast(storage));
         holder.results.deinit();

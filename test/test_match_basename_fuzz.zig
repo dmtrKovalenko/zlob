@@ -37,6 +37,7 @@ const plain_tokens = [_]Token{
 };
 
 const brace_tokens = [_]Token{
+    .{ .pat = "{}", .samples = &.{""} },
     .{ .pat = "{a,lib}", .samples = &.{ "a", "lib" } },
     .{ .pat = "{.so,b*}", .samples = &.{ ".so", "bq" } },
     .{ .pat = "{,a}", .samples = &.{ "", "a" } },

@@ -27,7 +27,7 @@ pub const Pattern = struct {
     /// For simple suffix patterns like *.rs
     suffix: ?[]const u8,
     /// Pre-computed suffix length for fast comparison
-    suffix_len: u8,
+    suffix_len: usize,
     /// Pre-computed u32 of suffix for SIMD-style matching (suffixes <= 4 bytes)
     suffix_u32: u32,
     /// Little-endian packing of suffixes of 5..8 bytes: comparing it against
@@ -35,10 +35,19 @@ pub const Pattern = struct {
     /// a memcmp (`.mod.c`, `.patch`, `.dt.yaml`-style suffixes).
     suffix_u64: u64,
     /// Index in original pattern list (for negation ordering)
-    index: u16,
+    index: usize,
     /// Pre-split components for anchored or recursive wildcard matching.
     /// Empty for basename-only wildcard patterns.
     segments: [][]const u8 = &.{},
+    /// Literal bytes before the first `*`, `?`, `[` or `\` — a matching
+    /// string must start with them. Empty for literal patterns.
+    literal_prefix: []const u8 = &.{},
+    /// Longest literal run between wildcards of a basename pattern (`.o.` in
+    /// `*.o.*`, `-image` in `vdso*-image*.c`). A matching basename must
+    /// contain it, so `containsSub` rejects most entries before fnmatch.
+    /// Empty when no useful run exists or the pattern has escapes/brackets
+    /// that make the derivation unsafe.
+    required_sub: []const u8 = &.{},
 };
 
 /// String hash map for O(1) literal lookups
@@ -49,9 +58,11 @@ const StringHashMap = std.StringHashMap(PatternMatch);
 /// 2-byte gates (one cache line covers 32 patterns) and touches the full
 /// ~100-byte `Pattern` struct only when a gate passes — for typical entries
 /// every pattern is rejected right here.
-pub const WildcardGate = packed struct(u16) {
+pub const WildcardGate = packed struct(u32) {
     /// Required last char (valid when `has_rc`).
     rc: u8,
+    fc: u8,
+    has_fc: bool,
     has_rc: bool,
     /// `rc` is checked against the basename; otherwise against the full path.
     rc_on_basename: bool,
@@ -59,12 +70,14 @@ pub const WildcardGate = packed struct(u16) {
     rc_on_path: bool,
     /// dir_only basename pattern: skip entirely for non-directories.
     skip_for_file: bool,
-    _pad: u4 = 0,
+    _pad: u11 = 0,
 
     fn init(p: *const Pattern) WildcardGate {
         const basename_only = !p.anchored and !p.has_slash;
         return .{
             .rc = p.required_last_char orelse 0,
+            .fc = if (p.literal_prefix.len > 0) p.literal_prefix[0] else 0,
+            .has_fc = p.literal_prefix.len > 0,
             .has_rc = p.required_last_char != null,
             .rc_on_basename = basename_only,
             .rc_on_path = !p.has_double_star or !p.dir_only,
@@ -74,8 +87,13 @@ pub const WildcardGate = packed struct(u16) {
 
     /// True when the pattern cannot match this entry — mirrors the inline
     /// reject checks previously duplicated in both checkWithBasename loops.
-    inline fn rejects(g: WildcardGate, path_last: i16, basename_last: i16, is_dir: bool) bool {
+    inline fn rejects(g: WildcardGate, path_last: i16, basename_last: i16, path_first: i16, basename_first: i16, is_dir: bool) bool {
         if (g.skip_for_file and !is_dir) return true;
+        if (g.has_fc) {
+            if (g.rc_on_basename) {
+                if (basename_first != g.fc) return true;
+            } else if (path_first != g.fc) return true;
+        }
         if (g.has_rc) {
             if (g.rc_on_basename) {
                 if (basename_last != g.rc) return true;
@@ -102,6 +120,22 @@ pub const LastByteFilter = struct {
         return (self.bits[b >> 6] >> @as(u6, @truncate(b))) & 1 != 0;
     }
 
+    pub inline fn addByte(self: *LastByteFilter, b: u8) void {
+        self.bits[b >> 6] |= @as(u64, 1) << @as(u6, @truncate(b));
+    }
+
+    pub inline fn setAll(self: *LastByteFilter) void {
+        self.bits = .{ ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0), ~@as(u64, 0) };
+    }
+
+    pub inline fn merge(self: *LastByteFilter, other: LastByteFilter) void {
+        for (&self.bits, other.bits) |*a, b| a.* |= b;
+    }
+
+    pub inline fn mayContainByte(self: *const LastByteFilter, b: u8) bool {
+        return (self.bits[b >> 6] >> @as(u6, @truncate(b))) & 1 != 0;
+    }
+
     fn fromMap(map: *const StringHashMap) LastByteFilter {
         var f = LastByteFilter{};
         var it = map.keyIterator();
@@ -113,7 +147,7 @@ pub const LastByteFilter = struct {
 const PatternMatch = struct {
     negated: bool,
     dir_only: bool,
-    index: u16,
+    index: usize,
 };
 
 /// Gitignore pattern set with optimized matching
@@ -145,6 +179,18 @@ pub const GitIgnore = struct {
     literal_dirs_last: LastByteFilter,
     literal_files_last: LastByteFilter,
     anchored_paths_last: LastByteFilter,
+    /// Union of the last-byte filters of every category that can produce an
+    /// ignored verdict (literal maps, anchored dirs, suffixes, wildcard rc /
+    /// trailing bracket class). All-ones when any positive wildcard pattern
+    /// has no statically known last byte. Negated patterns are excluded: they
+    /// can only ever flip a verdict to "not ignored", so a chain-level test
+    /// that skips them returns the same answer.
+    any_last: LastByteFilter,
+    /// 512-bit bloom over `(last_byte * 67 + len) & 511` of every key in
+    /// `literal_dirs` and `literal_files`. A wyhash probe only runs when some
+    /// literal key shares the candidate's (last byte, length) — a stricter
+    /// gate than the per-map last-byte filters, in 64 bytes.
+    lit_ll: [8]u64,
     /// Inclusive start offset in suffix_patterns for each suffix last byte.
     suffix_bucket_start: [256]u32,
     /// Exclusive end offset in suffix_patterns for each suffix last byte.
@@ -152,7 +198,7 @@ pub const GitIgnore = struct {
     /// Whether any negation pattern exists (enables early termination)
     has_negations: bool,
     /// Index of first negation pattern (for early termination)
-    first_negation_index: u16,
+    first_negation_index: usize,
     /// True when no patterns were parsed (empty/comment-only .gitignore)
     is_empty: bool,
     /// True when wildcard matching needs the caller's path pre-split. The field
@@ -162,6 +208,7 @@ pub const GitIgnore = struct {
     dir_cache: std.StringHashMap(bool),
 
     const Self = @This();
+    pub const Syntax = enum { git, ignore_compat };
 
     /// Load and parse .gitignore from current working directory
     /// Returns null if no .gitignore file exists
@@ -172,10 +219,7 @@ pub const GitIgnore = struct {
             if (err == error.StreamTooLong) return null;
             return err;
         };
-        errdefer allocator.free(content);
-        const sources = try allocator.alloc([]const u8, 1);
-        sources[0] = content;
-        return try parseOwnedMulti(allocator, sources);
+        return try parseOwned(allocator, content);
     }
 
     /// Load and parse `.gitignore` from a specific directory.
@@ -192,10 +236,16 @@ pub const GitIgnore = struct {
             if (err == error.FileNotFound or err == error.StreamTooLong) return null;
             return err;
         };
-        errdefer allocator.free(content);
-        const sources = try allocator.alloc([]const u8, 1);
+        return try parseOwned(allocator, content);
+    }
+
+    fn parseOwned(allocator: Allocator, content: []const u8) !Self {
+        const sources = allocator.alloc([]const u8, 1) catch |err| {
+            allocator.free(content);
+            return err;
+        };
         sources[0] = content;
-        return try parseOwnedMulti(allocator, sources);
+        return parseOwnedMulti(allocator, sources);
     }
 
     /// Check if a pattern text contains any glob wildcards (SIMD-accelerated)
@@ -287,12 +337,16 @@ pub const GitIgnore = struct {
     /// Parse gitignore content from a borrowed string. The bytes are duped
     /// internally; the caller retains ownership of `content`.
     pub fn parse(allocator: Allocator, content: []const u8) !Self {
-        const owned = try allocator.dupe(u8, content);
-        errdefer allocator.free(owned);
+        return parseWithSyntax(allocator, content, .git);
+    }
+
+    pub fn parseWithSyntax(allocator: Allocator, content: []const u8, syntax: Syntax) !Self {
         const sources = try allocator.alloc([]const u8, 1);
-        sources[0] = owned;
-        errdefer allocator.free(sources);
-        return try parseOwnedMulti(allocator, sources);
+        sources[0] = allocator.dupe(u8, content) catch |err| {
+            allocator.free(sources);
+            return err;
+        };
+        return parseOwnedMultiWithSyntax(allocator, sources, syntax);
     }
 
     /// Parse multiple gitignore documents in one pass and take ownership of
@@ -300,6 +354,10 @@ pub const GitIgnore = struct {
     /// given order, so patterns from later files get higher indices and win
     /// ties (`.ignore` after `.gitignore` like ripgrep does)
     pub fn parseOwnedMulti(allocator: Allocator, sources: [][]const u8) !Self {
+        return parseOwnedMultiWithSyntax(allocator, sources, .git);
+    }
+
+    pub fn parseOwnedMultiWithSyntax(allocator: Allocator, sources: [][]const u8, syntax: Syntax) !Self {
         errdefer {
             for (sources) |src| allocator.free(src);
             allocator.free(sources);
@@ -322,17 +380,19 @@ pub const GitIgnore = struct {
         defer suffix_list.deinit();
 
         var has_negations = false;
-        var first_negation_index: u16 = std.math.maxInt(u16);
-        var index: u16 = 0;
+        var first_negation_index: usize = std.math.maxInt(usize);
+        var index: usize = 0;
 
-        for (sources) |content| {
+        for (sources) |doc| {
+            const bom = "\xef\xbb\xbf";
+            const content = if (mem.startsWith(u8, doc, bom)) doc[bom.len..] else doc;
             var line_iter = mem.splitScalar(u8, content, '\n');
             while (line_iter.next()) |raw_line| {
                 const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
                     raw_line[0 .. raw_line.len - 1]
                 else
                     raw_line;
-                const pattern = parseLine(line, index) orelse continue;
+                const pattern = parseLineWithSyntax(line, index, syntax) orelse continue;
 
                 try patterns_list.append(pattern);
 
@@ -390,8 +450,8 @@ pub const GitIgnore = struct {
                 return a.suffix_len < b.suffix_len;
             }
         }.lessThan);
-        var suffix_bucket_start = [_]u32{std.math.maxInt(u32)} ** 256;
-        var suffix_bucket_end = [_]u32{0} ** 256;
+        var suffix_bucket_start: [256]u32 = @splat(std.math.maxInt(u32));
+        var suffix_bucket_end: [256]u32 = @splat(0);
         for (suffix_patterns, 0..) |pattern, i| {
             const last = pattern.suffix.?[pattern.suffix.?.len - 1];
             if (suffix_bucket_start[last] == std.math.maxInt(u32)) {
@@ -417,6 +477,38 @@ pub const GitIgnore = struct {
         errdefer allocator.free(wildcard_gates);
         for (wildcard_patterns, wildcard_gates) |*p, *g| g.* = WildcardGate.init(p);
 
+        var lit_ll: [8]u64 = @splat(0);
+        {
+            var it = literal_dirs.keyIterator();
+            while (it.next()) |k| litLlSet(&lit_ll, k.*);
+            var it2 = literal_files.keyIterator();
+            while (it2.next()) |k| litLlSet(&lit_ll, k.*);
+        }
+        var any_last = LastByteFilter{};
+        any_last.merge(LastByteFilter.fromMap(&literal_dirs));
+        any_last.merge(LastByteFilter.fromMap(&literal_files));
+        any_last.merge(LastByteFilter.fromMap(&anchored_literal_paths));
+        for (anchored_literal_dirs) |p| any_last.add(p.text);
+        for (suffix_patterns) |p| {
+            if (!p.negated) any_last.add(p.suffix.?);
+        }
+        for (wildcard_patterns, wildcard_gates) |p, g| {
+            if (p.negated) continue;
+            // Same soundness condition as WildcardGate.rejects: a last-byte
+            // gate is only valid when it is checked on the basename or the
+            // full path is a safe stand-in for it.
+            const gateable = g.rc_on_basename or g.rc_on_path;
+            if (gateable and g.has_rc) {
+                any_last.addByte(g.rc);
+            } else if (gateable and trailingBracketClass(p.text) != null) {
+                // `*.tab.[ch]`, `*.py[cod]`: the last byte is one of a small
+                // set — keep the chain filter selective instead of all-ones.
+                any_last.merge(trailingBracketClass(p.text).?);
+            } else {
+                any_last.setAll();
+            }
+        }
+
         var has_ds_wildcards = false;
         for (wildcard_patterns) |p| {
             if (p.segments.len > 0) {
@@ -432,6 +524,8 @@ pub const GitIgnore = struct {
             .literal_dirs_last = LastByteFilter.fromMap(&literal_dirs),
             .literal_files_last = LastByteFilter.fromMap(&literal_files),
             .anchored_paths_last = LastByteFilter.fromMap(&anchored_literal_paths),
+            .any_last = any_last,
+            .lit_ll = lit_ll,
             .literal_dirs = literal_dirs,
             .literal_files = literal_files,
             .anchored_literal_paths = anchored_literal_paths,
@@ -463,18 +557,116 @@ pub const GitIgnore = struct {
         return null;
     }
 
+    /// Longest literal run of a wildcard basename pattern that starts at or
+    /// after `from` (the end of the literal prefix). Runs are bytes outside
+    /// `*`, `?` and bracket expressions. Returns empty when the pattern has an
+    /// escape or an unterminated `[` (fnmatch then treats the tail
+    /// differently than a byte scan would), which keeps the gate a pure
+    /// necessary condition.
+    fn extractRequiredSub(text: []const u8, from: usize) []const u8 {
+        if (mem.indexOfScalar(u8, text, '\\') != null) return &.{};
+        var best: []const u8 = &.{};
+        var i: usize = from;
+        var run_start: ?usize = null;
+        while (i < text.len) {
+            const c = text[i];
+            if (c == '*' or c == '?' or c == '[') {
+                if (run_start) |s| {
+                    if (i - s > best.len) best = text[s..i];
+                    run_start = null;
+                }
+                if (c == '[') {
+                    const close = bracketEnd(text, i) orelse return &.{};
+                    i = close + 1;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if (run_start == null) run_start = i;
+            i += 1;
+        }
+        if (run_start) |s| {
+            if (text.len - s > best.len) best = text[s..];
+        }
+        return best;
+    }
+
+    /// Index of the `]` closing the bracket expression at `open` (mirrors
+    /// fnmatch's matchBracketBitmap: optional `!`/`^`, a leading `]` is a
+    /// set member). Null if unterminated, or if the set contains a `[:`
+    /// POSIX class opener: fnmatch skips `[:name:]` only for valid names and
+    /// otherwise closes at the next `]`, and reproducing that table here
+    /// buys nothing for real-world ignore files — callers simply drop the gate.
+    fn bracketEnd(text: []const u8, open: usize) ?usize {
+        var pi = open + 1;
+        if (pi < text.len and (text[pi] == '!' or text[pi] == '^')) pi += 1;
+        const start = pi;
+        while (pi < text.len) : (pi += 1) {
+            if (text[pi] == ']' and pi > start) return pi;
+            if (text[pi] == '[' and pi + 1 < text.len and text[pi + 1] == ':') return null;
+        }
+        return null;
+    }
+
+    /// For a pattern ending in a simple bracket set (`*.py[cod]`, `*.tab.[ch]`)
+    /// — no negation, ranges or POSIX classes — the set of possible last bytes.
+    /// Null when the pattern's last byte is not so constrained.
+    fn trailingBracketClass(text: []const u8) ?LastByteFilter {
+        if (text.len < 3 or text[text.len - 1] != ']') return null;
+        if (mem.indexOfScalar(u8, text, '\\') != null) return null;
+        // Walk brackets left to right the way fnmatch does, so `*[a[bc]` is
+        // seen as one set {a,[,b,c} and not as a trailing `[bc]`.
+        var open: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (text[i] != '[') continue;
+            const close = bracketEnd(text, i) orelse return null;
+            if (close == text.len - 1) {
+                open = i;
+                break;
+            }
+            i = close;
+        } else return null;
+        const body = text[open + 1 .. text.len - 1];
+        if (body.len == 0) return null;
+        if (body[0] == '!' or body[0] == '^') return null;
+        var f = LastByteFilter{};
+        for (body, 0..) |c, k| {
+            // A `-` that is not first or last denotes a range.
+            if (c == '-' and k > 0 and k + 1 < body.len) return null;
+            if (c == '[' or c == ']') return null;
+            f.addByte(c);
+        }
+        return f;
+    }
+
     /// Parse a single line - returns pattern with text as slice into line
-    fn parseLine(line: []const u8, index: u16) ?Pattern {
+    fn parseLine(line: []const u8, index: usize) ?Pattern {
+        return parseLineWithSyntax(line, index, .git);
+    }
+
+    fn parseLineWithSyntax(line: []const u8, index: usize, document_syntax: Syntax) ?Pattern {
         var text = line;
 
         if (text.len == 0 or text[0] == '#') {
             return null;
         }
 
-        // Trim trailing unescaped spaces
-        while (text.len > 0 and text[text.len - 1] == ' ') {
-            if (text.len >= 2 and text[text.len - 2] == '\\') break;
-            text = text[0 .. text.len - 1];
+        // Malformed UTF-8 can name a real file on POSIX. Parse that line as
+        // bytes so Unicode trimming remains safe and later rules still apply.
+        const syntax = if (document_syntax == .ignore_compat and !std.unicode.utf8ValidateSlice(line))
+            .git
+        else
+            document_syntax;
+        if (syntax == .ignore_compat) {
+            text = trimIgnoreWhitespace(text);
+        } else {
+            // Trim trailing unescaped spaces
+            while (text.len > 0 and text[text.len - 1] == ' ') {
+                if (text.len >= 2 and text[text.len - 2] == '\\') break;
+                text = text[0 .. text.len - 1];
+            }
         }
 
         if (text.len == 0) return null;
@@ -490,7 +682,13 @@ pub const GitIgnore = struct {
         if (text[text.len - 1] == '/') {
             dir_only = true;
             text = text[0 .. text.len - 1];
+            if (syntax == .ignore_compat and mem.endsWith(u8, text, "\\")) text = text[0 .. text.len - 1];
             if (text.len == 0) return null;
+        }
+        if (syntax == .ignore_compat and mem.endsWith(u8, text, "\\")) {
+            var tail = text.len - 1;
+            while (tail > 0 and text[tail - 1] == '\\') tail -= 1;
+            if ((text.len - tail) % 2 != 0) return null;
         }
 
         // `**/**` is equivalent to `**`, so fold runs down to one before any
@@ -501,10 +699,21 @@ pub const GitIgnore = struct {
             text = collapseDoubleStarRuns(text);
         }
 
+        // `**/foo` matches `foo` in every directory — exactly what the plain
+        // basename pattern `foo` does. Dropping the prefix turns it into an
+        // unanchored (often literal or suffix) pattern that skips the
+        // per-entry path split and segment matcher entirely.
+        if (text.len > 3 and text[0] == '*' and text[1] == '*' and text[2] == '/' and
+            mem.indexOfScalar(u8, text[3..], '/') == null)
+        {
+            text = text[3..];
+        }
+
         var anchored = false;
         if (text[0] == '/') {
             anchored = true;
             text = text[1..];
+            if (text.len == 0) return null;
         } else {
             for (text) |ch| {
                 if (ch == '/') {
@@ -514,7 +723,8 @@ pub const GitIgnore = struct {
             }
         }
 
-        const is_literal = !hasWildcards(text);
+        const is_literal = !hasWildcards(text) or
+            (syntax == .ignore_compat and mem.indexOfAny(u8, text, "*?]") == null);
         // Literal patterns are compared byte-for-byte (hash lookups, memcmp),
         if (is_literal and mem.indexOfScalar(u8, text, '\\') != null) {
             text = unescapeLiteralInPlace(text);
@@ -525,11 +735,11 @@ pub const GitIgnore = struct {
         const has_slash = glob.indexOfCharSIMD(text, '/') != null;
 
         // Pre-compute suffix values for fast matching
-        var suffix_len: u8 = 0;
+        var suffix_len: usize = 0;
         var suffix_u32: u32 = 0;
         var suffix_u64: u64 = 0;
         if (suffix) |s| {
-            suffix_len = @intCast(s.len);
+            suffix_len = s.len;
             if (s.len <= 4) {
                 @memcpy(@as([*]u8, @ptrCast(&suffix_u32))[0..s.len], s);
             }
@@ -540,8 +750,22 @@ pub const GitIgnore = struct {
             }
         }
 
+        var literal_prefix: []const u8 = &.{};
+        var required_sub: []const u8 = &.{};
+        if (!is_literal) {
+            var pi: usize = 0;
+            while (pi < text.len and text[pi] != '*' and text[pi] != '?' and text[pi] != '[' and text[pi] != '\\') : (pi += 1) {}
+            literal_prefix = text[0..pi];
+            // Only basename patterns are fnmatch'ed as a whole string; the
+            // prefix is already checked by the gate, so pick the longest run
+            // after it.
+            if (!anchored and suffix == null) required_sub = extractRequiredSub(text, pi);
+        }
+
         return Pattern{
             .text = text,
+            .literal_prefix = literal_prefix,
+            .required_sub = required_sub,
             .negated = negated,
             .dir_only = dir_only,
             .anchored = anchored,
@@ -555,6 +779,21 @@ pub const GitIgnore = struct {
             .suffix_u64 = suffix_u64,
             .index = index,
         };
+    }
+
+    fn trimIgnoreWhitespace(line: []const u8) []const u8 {
+        if (mem.endsWith(u8, line, "\\ ")) return line;
+        var end = line.len;
+        while (end > 0) {
+            var start = end - 1;
+            while ((line[start] & 0xc0) == 0x80) start -= 1;
+            const ch = std.unicode.utf8Decode(line[start..end]) catch unreachable;
+            switch (ch) {
+                0x09...0x0d, 0x20, 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => end = start,
+                else => break,
+            }
+        }
+        return line[0..end];
     }
 
     /// Check if a path should be ignored - optimized version
@@ -586,13 +825,14 @@ pub const GitIgnore = struct {
 
         // Fast path: if no negations exist, we can use optimized lookups
         if (!self.has_negations) {
-            if (is_dir and self.literal_dirs_last.mayContain(basename)) {
+            const len_ok = self.litLenOk(basename);
+            if (is_dir and len_ok and self.literal_dirs_last.mayContain(basename)) {
                 if (self.literal_dirs.get(basename)) |_| {
                     return true;
                 }
             }
 
-            if (self.literal_files_last.mayContain(basename)) {
+            if (len_ok and self.literal_files_last.mayContain(basename)) {
                 if (self.literal_files.get(basename)) |match| {
                     if (!match.dir_only or is_dir) {
                         return true;
@@ -618,8 +858,11 @@ pub const GitIgnore = struct {
             // non-matching entry never loads the wide Pattern structs at all.
             const path_last: i16 = if (normalized_path.len > 0) normalized_path[normalized_path.len - 1] else -1;
             const base_last: i16 = if (basename.len > 0) basename[basename.len - 1] else -1;
+            const path_first: i16 = if (normalized_path.len > 0) normalized_path[0] else -1;
+            const base_first: i16 = if (basename.len > 0) basename[0] else -1;
             for (self.wildcard_gates, 0..) |gate, i| {
-                if (gate.rejects(path_last, base_last, is_dir)) continue;
+                if (gate.rejects(path_last, base_last, path_first, base_first, is_dir)) continue;
+                if (gate.has_fc and !mem.startsWith(u8, if (gate.rc_on_basename) basename else normalized_path, self.wildcard_patterns[i].literal_prefix)) continue;
                 // Anchored patterns (rc_on_basename == false) match via
                 // segments — split the path on first need, then reuse.
                 if (!gate.rc_on_basename and !segs_ready) {
@@ -638,15 +881,16 @@ pub const GitIgnore = struct {
         // pattern order, but avoid scanning literal/suffix patterns that
         // cannot match this basename.
         var ignored: ?bool = null;
-        var best_index: u16 = 0;
+        var best_index: usize = 0;
 
-        if (is_dir and self.literal_dirs_last.mayContain(basename)) {
+        const len_ok = self.litLenOk(basename);
+        if (is_dir and len_ok and self.literal_dirs_last.mayContain(basename)) {
             if (self.literal_dirs.get(basename)) |match| {
                 recordMatch(&best_index, &ignored, match.index, match.negated);
             }
         }
 
-        if (self.literal_files_last.mayContain(basename)) {
+        if (len_ok and self.literal_files_last.mayContain(basename)) {
             if (self.literal_files.get(basename)) |match| {
                 if (!match.dir_only or is_dir) {
                     recordMatch(&best_index, &ignored, match.index, match.negated);
@@ -670,8 +914,11 @@ pub const GitIgnore = struct {
 
         const path_last: i16 = if (normalized_path.len > 0) normalized_path[normalized_path.len - 1] else -1;
         const base_last: i16 = if (basename.len > 0) basename[basename.len - 1] else -1;
+        const path_first: i16 = if (normalized_path.len > 0) normalized_path[0] else -1;
+        const base_first: i16 = if (basename.len > 0) basename[0] else -1;
         for (self.wildcard_gates, 0..) |gate, i| {
-            if (gate.rejects(path_last, base_last, is_dir)) continue;
+            if (gate.rejects(path_last, base_last, path_first, base_first, is_dir)) continue;
+            if (gate.has_fc and !mem.startsWith(u8, if (gate.rc_on_basename) basename else normalized_path, self.wildcard_patterns[i].literal_prefix)) continue;
             if (!gate.rc_on_basename and !segs_ready) {
                 segs_ready = true;
                 path_segs = compiled_pattern.splitPathComponentsNormalized(normalized_path, &path_seg_buf);
@@ -685,12 +932,28 @@ pub const GitIgnore = struct {
         return ignored;
     }
 
+    inline fn litLlIndex(key: []const u8) u9 {
+        return @truncate(@as(u32, key[key.len - 1]) * 67 + @as(u32, @truncate(key.len)));
+    }
+
+    fn litLlSet(bits: *[8]u64, key: []const u8) void {
+        const i = litLlIndex(key);
+        bits[i >> 6] |= @as(u64, 1) << @as(u6, @truncate(i));
+    }
+
+    /// True when some literal key has this basename's (last byte, length).
+    fn litLenOk(self: *const Self, basename: []const u8) bool {
+        if (basename.len == 0) return false;
+        const i = litLlIndex(basename);
+        return (self.lit_ll[i >> 6] >> @as(u6, @truncate(i))) & 1 != 0;
+    }
+
     /// Compatibility alias for callers using the previous public name.
     pub fn checkWithBasename(self: *const Self, normalized_path: []const u8, basename: []const u8, is_dir: bool) ?bool {
         return self.checkInode(normalized_path, basename, is_dir);
     }
 
-    inline fn recordMatch(best_index: *u16, ignored: *?bool, index: u16, negated: bool) void {
+    inline fn recordMatch(best_index: *usize, ignored: *?bool, index: usize, negated: bool) void {
         if (ignored.* == null or index >= best_index.*) {
             best_index.* = index;
             ignored.* = !negated;
@@ -704,7 +967,7 @@ pub const GitIgnore = struct {
         return is_dir and mem.eql(u8, pattern.text, path);
     }
 
-    inline fn tailPackedU32(basename: []const u8, suffix_len: u8) u32 {
+    inline fn tailPackedU32(basename: []const u8, suffix_len: usize) u32 {
         var value: u32 = 0;
         const start = basename.len - suffix_len;
         @memcpy(@as([*]u8, @ptrCast(&value))[0..suffix_len], basename[start..][0..suffix_len]);
@@ -759,7 +1022,7 @@ pub const GitIgnore = struct {
         return false;
     }
 
-    inline fn recordSuffixMatches(self: *const Self, basename: []const u8, is_dir: bool, best_index: *u16, ignored: *?bool) void {
+    inline fn recordSuffixMatches(self: *const Self, basename: []const u8, is_dir: bool, best_index: *usize, ignored: *?bool) void {
         if (basename.len == 0) return;
         const bucket_key = basename[basename.len - 1];
         const start = self.suffix_bucket_start[bucket_key];
@@ -812,7 +1075,7 @@ pub const GitIgnore = struct {
                 if (basename.len < 8) break :blk mem.endsWith(u8, basename, pattern.suffix.?);
                 const tail_ptr = basename.ptr + basename.len - 8;
                 const tail: u64 = mem.readInt(u64, tail_ptr[0..8], .little);
-                const shift: u6 = @intCast(8 * (8 - @as(u32, suffix_len)));
+                const shift: u6 = @intCast(8 * (8 - suffix_len));
                 break :blk (tail >> shift) == pattern.suffix_u64;
             },
             else => mem.endsWith(u8, basename, pattern.suffix.?),
@@ -841,7 +1104,39 @@ pub const GitIgnore = struct {
         if (pattern.suffix_len > 0) {
             return matchSuffixFast(pattern, basename);
         }
+        // A basename that lacks the pattern's longest literal run can't match;
+        // this rejects almost everything `*.o.*` / `*.c.[012]*.*`-style
+        // patterns would otherwise fnmatch.
+        if (pattern.required_sub.len >= 2 and !containsSub(basename, pattern.required_sub)) return false;
         return glob.fnmatch.fnmatch(text, basename, .{});
+    }
+
+    /// Substring test tuned for short basenames and 2..8-byte needles: a
+    /// byte loop for the needle's first byte, then an inline compare of the
+    /// rest. `std.mem.indexOf` calls a non-inlined `mem.eql` at every
+    /// haystack position and `indexOfScalarPos` is an out-of-line vector
+    /// routine; at basename lengths both cost more than the fnmatch this
+    /// gate is meant to short-cut.
+    inline fn containsSub(hay: []const u8, needle: []const u8) bool {
+        if (hay.len < needle.len) return false;
+        const first = needle[0];
+        const rest = needle[1..];
+        // Only positions that leave room for the whole needle are candidates.
+        const last = hay.len - rest.len;
+        var at: usize = 0;
+        while (at < last) : (at += 1) {
+            if (hay[at] != first) continue;
+            const tail = hay[at + 1 ..][0..rest.len];
+            var same = true;
+            for (rest, tail) |a, b| {
+                if (a != b) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return true;
+        }
+        return false;
     }
 
     /// Whether a directory can be skipped without traversing it.
@@ -948,6 +1243,20 @@ test "parse comments and blank lines" {
     );
     defer gi.deinit();
     try std.testing.expectEqual(@as(usize, 0), gi.patterns.len);
+}
+
+test "parse ignore documents with a BOM and malformed UTF-8 lines" {
+    const content = "\xef\xbb\xbf*.tmp\n# caf\xe9\nraw-\x80  \n*.log\n!keep.log\ncompat\u{a0}\n";
+    for ([_]GitIgnore.Syntax{ .git, .ignore_compat }) |syntax| {
+        var gi = try GitIgnore.parseWithSyntax(std.testing.allocator, content, syntax);
+        defer gi.deinit();
+
+        try std.testing.expect(gi.isIgnored("a.tmp", false));
+        try std.testing.expect(gi.isIgnored("raw-\x80", false));
+        try std.testing.expect(gi.isIgnored("a.log", false));
+        try std.testing.expect(!gi.isIgnored("keep.log", false));
+        try std.testing.expectEqual(syntax == .ignore_compat, gi.isIgnored("compat", false));
+    }
 }
 
 test "parse simple patterns" {

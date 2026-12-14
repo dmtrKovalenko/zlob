@@ -14,7 +14,7 @@ zlob is a C library, zig library and a rust crate that makes globbing and file w
 - Faster than glibc up to 10x in specific cases and generally 1.2-1.7x faster. See [benchmarks](#Benchmarks)
 - Faster than rust's, node's, bun's, python's implementation by far
 - In addition to standard unix wildcard syntax supports `**` recursive patterns, braces `*.{c,h}`, `gitignore` and bash `extglob` patterns
-- Supports `.gitignore` out of the box
+- Supports `.gitignore` out of the box, including `.git/info/exclude` and git's `core.excludesFile`
 - Exports api for matching over paths (one or many) without involving file system
 - Exposes path length in the output struct for seamless FFI
 - Truly optimized for all platforms: 
@@ -125,6 +125,19 @@ pub fn main(init: std.process.Init) !void {
 }
 ```
 
+If you use the parallel walker (`zlob.walk`), opt out of Zig std's default
+256 KiB thread-local signal stack in your root module. `std.Thread` instantiates
+it for every spawned thread and glibc zeroes it inside `pthread_create`, which
+costs ~64 page faults and a `sigaltstack` syscall per worker on every walk
+(measured 25-35% of wall time on small trees at 16 threads):
+
+```zig
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+    .enable_segfault_handler = false,
+};
+```
+
 ## Rust
 
 zlob is also shared as an officially supported rust crate, find it on [crates.io](https://crates.io/crates/zlob) and read the [rust docs](https://docs.rs/zlob/1.4.2/zlob/)
@@ -157,7 +170,7 @@ Behavior is controlled using zlob flags. `ZLOB_RECOMMENDED` makes zlob behave li
 ### Included in ZLOB_RECOMMENDED
 
 - `ZLOB_NOSORT` - do not sort the output results, this is default behavior and it is recommended to use it for better performance
-- `ZLOB_BRACE` - enable support for `{a,b}` patterns
+- `ZLOB_BRACE` - enable support for `{a,b}` patterns. Expansion allows up to 64 steps per branch, 65,536 alternatives and 16 MiB of intermediate pattern bytes. Exceeding a limit reports resource exhaustion.
 - `ZLOB_TILDE` - expand `~` to the home directory
 - `ZLOB_TILDE_CHECK` - checks the user exists when expanding `~user` and returns error if it doesn't
 
@@ -165,7 +178,7 @@ Behavior is controlled using zlob flags. `ZLOB_RECOMMENDED` makes zlob behave li
 
 - `ZLOB_GITIGNORE` - reads the `.gitignore` file in the scanning directory first and uses as a prefilter
 - `ZLOB_PERIOD` - Allows to match hidden files using `*` and `?` patterns, by default these patterns do not match hidden files
-- `ZLOB_EXTGLOB` - enable support for bash extglob patterns like `@(pattern-list)`, `!(pattern-list)`, `?(pattern-list)`, `*(pattern-list)` and `+(pattern-list)`
+- `ZLOB_EXTGLOB` - enable support for bash extglob patterns like `@(pattern-list)`, `!(pattern-list)`, `?(pattern-list)`, `*(pattern-list)` and `+(pattern-list)`. A chain of more than 64 groups fails to match.
 
 - `ZLOB_FOLLOW_SYMLINKS` - follow symlinked directories when recursing with `**` (see [Symlinks and `**`](#symlinks-and-) below)
 - `ZLOB_MATCH_BASENAME` - a pattern with no `/` matches file *names* at any depth, the way `find -name`, gitignore, `rg -g` and minimatch's `matchBase` treat them (see [Basename matching](#basename-matching) below)
@@ -197,6 +210,13 @@ walker designed to replace the Rust `walkdir` and `ignore` crates, available fro
 
 Traversal can also be narrowed with a one or many (z)glob patterns.
 
+When upgrading, check walks that use `GITIGNORE`. A matching `.ignore` rule
+now takes precedence over Git rules even across directories. Use
+`SKIP_DOT_IGNORE` to skip `.ignore` rules. The nearest `.git` or `.jj`
+bounds Git rules, and `GITIGNORE_PARENTS` inherits `.gitignore` in standalone
+trees too. An explicitly selected directory is visited even if an ancestor
+rule excludes it.
+
 Here is how you can use it from different languages, starting with Rust:
 
 ```rust
@@ -212,12 +232,16 @@ for entry in results.iter() {
     println!("{} {:?}", entry.path().display(), entry.size());
 }
 
-// Raw walkdir/ignore-style traversal (skip gitignore files):
 WalkBuilder::new(".").options(WalkFlags::GITIGNORE).run(|entry| {
     println!("{}", entry.path().display());
 
     WalkState::Continue
 })?;
+
+// Inherit parent rules when the walk starts in a subdirectory.
+let subtree = WalkBuilder::new("src")
+    .options(WalkFlags::GITIGNORE | WalkFlags::GITIGNORE_PARENTS)
+    .build()?;
 
 // Glob-scoped traversal: only src/ is ever descended into.
 let rs_files = WalkBuilder::new(".").include("src/**/*.rs").build()?;
@@ -320,7 +344,7 @@ This allows a very fast SIMD processing of the paths and supports **NOT ALL** th
 
 ## Compilation
 
-Obviously to compile zlob as a C library you have to have installed `zig` toolchain (**only 0.16.0**) and then you can use standard make commands:
+To compile zlob as a C library, install Zig 0.17.1 or newer.
 
 ```bash
 make

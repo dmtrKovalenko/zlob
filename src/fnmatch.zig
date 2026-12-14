@@ -227,7 +227,7 @@ pub fn simdFindChar(haystack: []const u8, needle: u8) ?usize {
 
     if (haystack.len >= vec_len) {
         const Vec = @Vector(vec_len, u8);
-        const MaskInt = std.meta.Int(.unsigned, vec_len);
+        const MaskInt = @Int(.unsigned, vec_len);
         const needle_vec: Vec = @splat(needle);
 
         var i: usize = 0;
@@ -257,7 +257,7 @@ fn simdEqual(a: []const u8, b: []const u8) bool {
     const vec_len = std.simd.suggestVectorLength(u8) orelse 16;
     if (a.len >= vec_len) {
         const Vec = @Vector(vec_len, u8);
-        const MaskInt = std.meta.Int(.unsigned, vec_len);
+        const MaskInt = @Int(.unsigned, vec_len);
         const all_ones: MaskInt = @as(MaskInt, 0) -% 1;
         var i: usize = 0;
         while (i + vec_len <= a.len) : (i += vec_len) {
@@ -290,7 +290,7 @@ inline fn matchBracketBitmap(pattern: []const u8, bracket_pos: usize, ch: u8) st
     const bracket_start = pi;
 
     // Build a 256-bit bitmap for the character set
-    var bitmap: [32]u8 = [_]u8{0} ** 32;
+    var bitmap: [32]u8 = @splat(0);
 
     while (pi < pattern.len) {
         const set_c = pattern[pi];
@@ -390,7 +390,7 @@ fn getPosixClassType(name: []const u8) PosixCharClass {
 
 /// Comptime-precomputed 256-bit bitmap for each POSIX character class.
 fn posixClassBitmap(comptime class_type: PosixCharClass) [32]u8 {
-    var bitmap: [32]u8 = [_]u8{0} ** 32;
+    var bitmap: [32]u8 = @splat(0);
     switch (class_type) {
         .alpha => {
             addRangeToBitmap(&bitmap, 'A', 'Z');
@@ -448,16 +448,16 @@ fn posixClassBitmap(comptime class_type: PosixCharClass) [32]u8 {
 
 /// Lookup table of precomputed POSIX class bitmaps, indexed by enum value.
 const posix_class_bitmaps = blk: {
-    const fields = @typeInfo(PosixCharClass).@"enum".fields;
-    var table: [fields.len][32]u8 = undefined;
-    for (fields) |field| {
-        table[field.value] = posixClassBitmap(@enumFromInt(field.value));
+    const classes = std.meta.tags(PosixCharClass);
+    var table: [classes.len][32]u8 = undefined;
+    for (classes) |class| {
+        table[@backingInt(class)] = posixClassBitmap(class);
     }
     break :blk table;
 };
 
 fn addPosixClassToBitmap(bitmap: *[32]u8, class_type: PosixCharClass) void {
-    const class_bits: @Vector(32, u8) = posix_class_bitmaps[@intFromEnum(class_type)];
+    const class_bits: @Vector(32, u8) = posix_class_bitmaps[@backingInt(class_type)];
     const current: @Vector(32, u8) = bitmap.*;
     bitmap.* = current | class_bits;
 }
@@ -598,8 +598,18 @@ pub fn matchExtglob(pattern: []const u8, string: []const u8) bool {
     return matchExtglobImpl(pattern, string, 0, 0);
 }
 
-fn matchExtglobImpl(pattern: []const u8, string: []const u8, pat_start: usize, str_start: usize) bool {
-    var pi = pat_start;
+const ExtglobTail = struct {
+    pattern: []const u8,
+    depth: usize,
+
+    fn matches(self: ExtglobTail, string: []const u8, start: usize) bool {
+        if (self.pattern.len == 0) return start == string.len;
+        return matchExtglobImpl(self.pattern, string, self.depth, start);
+    }
+};
+
+fn matchExtglobImpl(pattern: []const u8, string: []const u8, depth: usize, str_start: usize) bool {
+    var pi: usize = 0;
     var si = str_start;
 
     // Saved positions for star backtracking
@@ -629,15 +639,17 @@ fn matchExtglobImpl(pattern: []const u8, string: []const u8, pat_start: usize, s
                 };
 
                 const content = pattern[open_paren + 1 .. close_paren];
-                const rest_pattern = pattern[close_paren + 1 ..];
+                // Each successive group keeps its alternatives on the stack.
+                if (depth >= 64) return false;
+                const tail = ExtglobTail{ .pattern = pattern[close_paren + 1 ..], .depth = depth + 1 };
 
                 var alt_buffer: [32][]const u8 = undefined;
                 const alternatives = splitAlternatives(content, &alt_buffer);
 
                 // Try matching the extglob construct.
-                // If it succeeds, we're done (rest_pattern handles the tail).
+                // If it succeeds, we're done (tail handles the tail).
                 // If it fails and we have a saved star, backtrack.
-                if (matchExtglobType(ext_type, alternatives, rest_pattern, string, si)) {
+                if (matchExtglobType(ext_type, alternatives, tail, string, si)) {
                     return true;
                 }
 
@@ -724,69 +736,69 @@ fn matchExtglobImpl(pattern: []const u8, string: []const u8, pat_start: usize, s
 fn matchExtglobType(
     ext_type: ExtglobType,
     alternatives: []const []const u8,
-    rest_pattern: []const u8,
+    tail: ExtglobTail,
     string: []const u8,
     str_pos: usize,
 ) bool {
     return switch (ext_type) {
-        .at => matchAt(alternatives, rest_pattern, string, str_pos),
-        .question => matchQuestion(alternatives, rest_pattern, string, str_pos),
-        .star => matchStar(alternatives, rest_pattern, string, str_pos),
-        .plus => matchPlus(alternatives, rest_pattern, string, str_pos),
-        .not => matchNot(alternatives, rest_pattern, string, str_pos),
+        .at => matchAt(alternatives, tail, string, str_pos),
+        .question => matchQuestion(alternatives, tail, string, str_pos),
+        .star => matchStar(alternatives, tail, string, str_pos),
+        .plus => matchPlus(alternatives, tail, string, str_pos),
+        .not => matchNot(alternatives, tail, string, str_pos),
     };
 }
 
 /// @(a|b) - Match exactly one of the alternatives
-fn matchAt(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
+fn matchAt(alternatives: []const []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
     for (alternatives) |alt| {
-        if (tryMatchAlternative(alt, rest_pattern, string, str_pos)) return true;
+        if (tryMatchAlternative(alt, tail, string, str_pos)) return true;
     }
     return false;
 }
 
 /// ?(a|b) - Match zero or one occurrence
-fn matchQuestion(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
+fn matchQuestion(alternatives: []const []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
     // Zero occurrences
-    if (matchExtglobImpl(rest_pattern, string, 0, str_pos)) return true;
+    if (tail.matches(string, str_pos)) return true;
     // One occurrence
-    return matchAt(alternatives, rest_pattern, string, str_pos);
+    return matchAt(alternatives, tail, string, str_pos);
 }
 
 /// *(a|b) - Match zero or more occurrences
-fn matchStar(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
+fn matchStar(alternatives: []const []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
     // Zero occurrences
-    if (matchExtglobImpl(rest_pattern, string, 0, str_pos)) return true;
+    if (tail.matches(string, str_pos)) return true;
     // One or more
-    return matchPlus(alternatives, rest_pattern, string, str_pos);
+    return matchPlus(alternatives, tail, string, str_pos);
 }
 
 /// +(a|b) - Match one or more occurrences
-fn matchPlus(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
-    // Use a visited bitset to avoid exponential re-exploration of the same string positions.
-    // Supports strings up to 1024 chars; beyond that falls back to unguarded recursion.
-    var visited: [1024 / 8]u8 = [_]u8{0} ** (1024 / 8);
-    return matchPlusInner(alternatives, rest_pattern, string, str_pos, &visited);
-}
-
-fn matchPlusInner(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize, visited: *[1024 / 8]u8) bool {
-    // Memoization: if we've already tried this str_pos and it failed, skip it
-    if (str_pos < 1024) {
-        const byte_idx = str_pos >> 3;
-        const bit_mask = @as(u8, 1) << @as(u3, @truncate(str_pos & 7));
-        if (visited[byte_idx] & bit_mask != 0) return false;
-        visited[byte_idx] |= bit_mask;
-    }
-
-    for (alternatives) |alt| {
-        var end_pos = str_pos;
-        while (end_pos <= string.len) : (end_pos += 1) {
-            const candidate = string[str_pos..end_pos];
-            if (fnmatchCore(alt, candidate, true)) {
-                if (matchExtglobImpl(rest_pattern, string, 0, end_pos)) return true;
-                if (end_pos > str_pos) {
-                    if (matchPlusInner(alternatives, rest_pattern, string, end_pos, visited)) return true;
-                }
+fn matchPlus(alternatives: []const []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
+    // Process reachable positions in increasing order. Each nonempty match
+    // advances, so a position never needs to be processed twice.
+    const remaining = string.len - str_pos;
+    var local: [128]u8 = undefined;
+    const size = remaining / 8 + 1;
+    const reachable = if (size <= local.len) local[0..size] else std.heap.page_allocator.alloc(u8, size) catch return false;
+    defer if (size > local.len) std.heap.page_allocator.free(reachable);
+    @memset(reachable, 0);
+    reachable[0] = 1;
+    var furthest: usize = 0;
+    var pos: usize = 0;
+    while (pos <= furthest) : (pos += 1) {
+        if (reachable[pos / 8] & (@as(u8, 1) << @truncate(pos)) == 0) continue;
+        for (alternatives) |alt| {
+            // Only '*' can consume more bytes than the pattern contains.
+            const max_len = if (mem.indexOfScalar(u8, alt, '*') == null) @min(alt.len, remaining - pos) else remaining - pos;
+            var end = pos;
+            while (end <= pos + max_len) : (end += 1) {
+                const bit = @as(u8, 1) << @truncate(end);
+                if (end != pos and reachable[end / 8] & bit != 0) continue;
+                if (!fnmatchCore(alt, string[str_pos + pos .. str_pos + end], true)) continue;
+                if (tail.matches(string, str_pos + end)) return true;
+                reachable[end / 8] |= bit;
+                furthest = @max(furthest, end);
             }
         }
     }
@@ -794,7 +806,7 @@ fn matchPlusInner(alternatives: []const []const u8, rest_pattern: []const u8, st
 }
 
 /// !(a|b) - Match anything except the alternatives
-fn matchNot(alternatives: []const []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
+fn matchNot(alternatives: []const []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
     var end_pos = str_pos;
     while (end_pos <= string.len) : (end_pos += 1) {
         const candidate = string[str_pos..end_pos];
@@ -808,19 +820,19 @@ fn matchNot(alternatives: []const []const u8, rest_pattern: []const u8, string: 
         }
 
         if (!matches_any) {
-            if (matchExtglobImpl(rest_pattern, string, 0, end_pos)) return true;
+            if (tail.matches(string, end_pos)) return true;
         }
     }
 
     return false;
 }
 
-fn tryMatchAlternative(alt: []const u8, rest_pattern: []const u8, string: []const u8, str_pos: usize) bool {
+fn tryMatchAlternative(alt: []const u8, tail: ExtglobTail, string: []const u8, str_pos: usize) bool {
     var end_pos = str_pos;
     while (end_pos <= string.len) : (end_pos += 1) {
         const candidate = string[str_pos..end_pos];
         if (fnmatchCore(alt, candidate, true)) {
-            if (matchExtglobImpl(rest_pattern, string, 0, end_pos)) return true;
+            if (tail.matches(string, end_pos)) return true;
         }
     }
     return false;

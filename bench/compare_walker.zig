@@ -4,6 +4,13 @@
 const std = @import("std");
 const walker_mod = @import("walker");
 
+// Root-module opt-out for per-worker signal-stack setup; see README.md.
+pub const std_options: std.Options = .{
+    .signal_stack_size = null,
+    .enable_segfault_handler = false,
+    .allow_stack_tracing = false,
+};
+
 pub fn main() !void {
     const io = std.Io.Threaded.global_single_threaded.io();
     var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
@@ -35,7 +42,7 @@ fn runBenchmark(io: std.Io, allocator: std.mem.Allocator, test_path: []const u8,
     const iterations: usize = 10;
 
     std.debug.print("{s}\n", .{name});
-    std.debug.print("{s}\n", .{"-" ** 50});
+    std.debug.print("{s}\n", .{@as([50]u8, @splat('-'))});
 
     // Verify directory exists
     std.Io.Dir.cwd().access(io, test_path, .{}) catch {

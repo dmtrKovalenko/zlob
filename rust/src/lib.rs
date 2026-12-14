@@ -166,6 +166,19 @@
 //! }
 //! ```
 
+// build.rs links the static library from these crates. They have no Rust API;
+// naming them here keeps Cargo from reporting them as unused dependencies.
+#[cfg(all(feature = "prebuilt", target_os = "android"))]
+use zlob_prebuilt_android as _;
+#[cfg(all(feature = "prebuilt", target_vendor = "apple"))]
+use zlob_prebuilt_apple as _;
+#[cfg(all(feature = "prebuilt", any(target_os = "freebsd", target_os = "netbsd")))]
+use zlob_prebuilt_bsd as _;
+#[cfg(all(feature = "prebuilt", target_os = "linux"))]
+use zlob_prebuilt_linux as _;
+#[cfg(all(feature = "prebuilt", windows))]
+use zlob_prebuilt_windows as _;
+
 mod error;
 mod flags;
 mod indicies;
@@ -175,13 +188,12 @@ mod slices;
 pub mod walk;
 mod zlob;
 
-#[allow(
-    non_upper_case_globals,
-    non_camel_case_types,
-    non_snake_case,
-    dead_code,
-    clippy::all
-)]
+// Raw FFI bindings, generated from include/zlob.h by rust/bindgen.
+#[allow(non_upper_case_globals)]
+#[allow(non_camel_case_types)]
+#[allow(non_snake_case)]
+#[allow(dead_code)]
+#[allow(clippy::all)]
 mod ffi;
 
 impl Default for ffi::zlob_t {

@@ -36,6 +36,27 @@ pub struct Zlob {
 }
 
 impl Zlob {
+    fn from_result(code: i32, inner: ffi::zlob_t) -> Result<Option<Self>, ZlobError> {
+        if !ZlobError::from_code(code)? {
+            return Ok(None);
+        }
+        let result = Self { inner };
+        // Unix filenames and Windows WTF-8 need not be valid Rust strings.
+        for index in 0..result.len() {
+            std::str::from_utf8(result.path_bytes(index)).map_err(|_| ZlobError::InvalidInput)?;
+        }
+        Ok(Some(result))
+    }
+
+    fn path_bytes(&self, index: usize) -> &[u8] {
+        // SAFETY: Both callers bound index by zlo_pathc. The result owns the bytes.
+        unsafe {
+            let ptr = *self.inner.zlo_pathv.add(index) as *const u8;
+            let len = *self.inner.zlo_pathlen.add(index);
+            slice::from_raw_parts(ptr, len)
+        }
+    }
+
     /// Returns the number of matched paths.
     #[inline]
     pub fn len(&self) -> usize {
@@ -57,13 +78,8 @@ impl Zlob {
         if index >= self.len() {
             return None;
         }
-        unsafe {
-            let ptr = *self.inner.zlo_pathv.add(index) as *const u8;
-            let len = *self.inner.zlo_pathlen.add(index);
-            let bytes = slice::from_raw_parts(ptr, len);
-            // SAFETY: zlob guarantees UTF-8 valid paths (they come from the filesystem)
-            Some(std::str::from_utf8_unchecked(bytes))
-        }
+        // SAFETY: from_result validated every path before exposing this result.
+        Some(unsafe { std::str::from_utf8_unchecked(self.path_bytes(index)) })
     }
 
     /// Returns an iterator over the matched paths.
@@ -231,6 +247,7 @@ impl std::iter::FusedIterator for ZlobIter<'_> {}
 ///
 /// * `Ok(Some(Zlob))` - Matches were found
 /// * `Ok(None)` - No matches found (pattern is valid but no files match)
+/// * `Err(ZlobError::InvalidInput)` - A matched path is not valid UTF-8
 /// * `Err(ZlobError)` - An error occurred (out of memory, read error, etc.)
 ///
 /// # Example
@@ -277,11 +294,15 @@ pub fn zlob(pattern: &str, flags: ZlobFlags) -> Result<Option<Zlob>, ZlobError> 
 
     let result = unsafe { ffi::zlob(pattern_c.as_ptr(), flags.bits(), None, &mut inner) };
 
-    match ZlobError::from_code(result) {
-        Ok(true) => Ok(Some(Zlob { inner })),
-        Ok(false) => Ok(None), // No matches
-        Err(err) => Err(err),
-    }
+    Zlob::from_result(result, inner)
+}
+
+/// Set the worker thread count used by [`ZlobFlags::PARALLEL`] recursive globs.
+///
+/// Default 4; `0` means one worker per CPU (capped). Process-wide, not
+/// per-call. With a single worker the serial walker is used.
+pub fn set_threads(threads: u32) {
+    unsafe { ffi::zlob_set_threads(threads) };
 }
 
 /// Perform glob pattern matching within a specific base directory.
@@ -299,6 +320,7 @@ pub fn zlob(pattern: &str, flags: ZlobFlags) -> Result<Option<Zlob>, ZlobError> 
 ///
 /// * `Ok(Some(Zlob))` - Matches were found
 /// * `Ok(None)` - No matches found (pattern is valid but no files match)
+/// * `Err(ZlobError::InvalidInput)` - A matched path is not valid UTF-8
 /// * `Err(ZlobError::Aborted)` - base_path is not an absolute path, or another error occurred
 /// * `Err(ZlobError::NoSpace)` - Out of memory
 ///
@@ -334,16 +356,31 @@ pub fn zlob_at(
         )
     };
 
-    match ZlobError::from_code(result) {
-        Ok(true) => Ok(Some(Zlob { inner })),
-        Ok(false) => Ok(None), // No matches
-        Err(err) => Err(err),
-    }
+    Zlob::from_result(result, inner)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_utf8_native_results() {
+        // NOCHECK produces arbitrary native path bytes even on UTF-8-only filesystems.
+        let mut inner = ffi::zlob_t::default();
+        let code = unsafe {
+            ffi::zlob(
+                c"bad-\xff*".as_ptr(),
+                ZlobFlags::NOCHECK.bits(),
+                None,
+                &mut inner,
+            )
+        };
+        assert_eq!(code, 0);
+        assert!(matches!(
+            Zlob::from_result(code, inner),
+            Err(ZlobError::InvalidInput)
+        ));
+    }
 
     #[test]
     fn test_zlob_basic() {
@@ -402,10 +439,10 @@ mod tests {
     fn test_zlob_brace_expansion() {
         // both individual and brace combination work correctly
         let result = zlob("*.toml", ZlobFlags::empty()).unwrap().unwrap();
-        assert!(result.len() >= 1);
+        assert!(!result.is_empty());
 
         let result = zlob("*.lock", ZlobFlags::empty()).unwrap().unwrap();
-        assert!(result.len() >= 1);
+        assert!(!result.is_empty());
 
         let result = zlob("*.{toml,lock}", ZlobFlags::empty()).unwrap();
         assert!(result.is_none());

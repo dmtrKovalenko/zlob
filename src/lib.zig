@@ -22,6 +22,8 @@ pub const PatternContext = zlob.PatternContext;
 /// Parallel recursive directory walker (walkdir/ignore replacement). See
 /// `walk.collect` / `walk.run` and `walk.WalkMetadata`.
 pub const walk = zlob.walk;
+/// Worker threads for ZLOB_PARALLEL recursive globs (see `flags.ZLOB_PARALLEL`).
+pub const setGlobParallelThreads = zlob.setGlobParallelThreads;
 
 pub const ZlobResults = zlob.ZlobResults;
 pub const ZlobError = zlob.ZlobError;
@@ -63,7 +65,7 @@ pub fn hasWildcards(s: []const u8) bool {
 pub fn match(allocator: std.mem.Allocator, io: std.Io, pattern: []const u8, flags_param: anytype) !?ZlobResults {
     const zflags = flagsToZlobFlags(flags_param);
 
-    var pzlob: zlob_t = undefined;
+    var pzlob: zlob_t = .{ .zlo_pathc = 0, .zlo_pathv = null, .zlo_offs = 0, .zlo_pathlen = undefined, .zlo_flags = 0 };
     const opt_result = try zlob.globSlice(allocator, io, pattern, zflags.toInt(), null, &pzlob);
 
     if (opt_result) |_| {
@@ -220,10 +222,10 @@ pub fn matchPathIndicesAtCompiled(allocator: std.mem.Allocator, base_path: []con
 /// Returns `error.Aborted` if `base_path` is not an absolute path (doesn't start with '/').
 pub fn matchAt(allocator: std.mem.Allocator, io: std.Io, base_path: []const u8, pattern: []const u8, flags_param: anytype) !?ZlobResults {
     const zflags = flagsToZlobFlags(flags_param);
-    const pattern_z = try allocator.dupeZ(u8, pattern);
+    const pattern_z = try allocator.dupeSentinel(u8, pattern, 0);
     defer allocator.free(pattern_z);
 
-    var pzlob: zlob_t = undefined;
+    var pzlob: zlob_t = .{ .zlo_pathc = 0, .zlo_pathv = null, .zlo_offs = 0, .zlo_pathlen = undefined, .zlo_flags = 0 };
     const opt_result = try zlob.globAt(allocator, io, base_path, pattern_z.ptr, zflags.toInt(), null, &pzlob);
 
     if (opt_result) |_| {
@@ -263,8 +265,8 @@ fn flagsToZlobFlags(flags_param: anytype) ZlobFlags {
         // anonymous-to-named struct coercion which is brittle across Zig
         // versions, especially for empty literals.
         var gf = ZlobFlags{};
-        inline for (@typeInfo(T).@"struct".fields) |field| {
-            @field(gf, field.name) = @field(flags_param, field.name);
+        inline for (comptime std.meta.fieldNames(T)) |name| {
+            @field(gf, name) = @field(flags_param, name);
         }
         return gf;
     } else {

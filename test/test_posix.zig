@@ -101,7 +101,7 @@ test "ZLOB_MARK - appends slash to directories" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "*");
+    const pattern = try allocator.dupeSentinel(u8, "*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -145,7 +145,7 @@ test "ZLOB_MARK - does not append slash to files" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -182,7 +182,7 @@ test "ZLOB_MARK - works with recursive glob" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "**/");
+    const pattern = try allocator.dupeSentinel(u8, "**/", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -223,7 +223,7 @@ test "ZLOB_DOOFFS - reserves offset slots at beginning" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -272,14 +272,14 @@ test "ZLOB_DOOFFS - works with ZLOB_APPEND" {
     pzlob.zlo_offs = 2;
 
     // First glob
-    const pattern1 = try allocator.dupeZ(u8, "*.txt");
+    const pattern1 = try allocator.dupeSentinel(u8, "*.txt", 0);
     defer allocator.free(pattern1);
     const result1 = c_lib.zlob(pattern1.ptr, zlob_flags.ZLOB_DOOFFS, null, &pzlob);
     try testing.expectEqual(0, result1);
     const first_count = pzlob.zlo_pathc;
 
     // Second glob with APPEND
-    const pattern2 = try allocator.dupeZ(u8, "*.c");
+    const pattern2 = try allocator.dupeSentinel(u8, "*.c", 0);
     defer allocator.free(pattern2);
     const result2 = c_lib.zlob(pattern2.ptr, zlob_flags.ZLOB_DOOFFS | zlob_flags.ZLOB_APPEND, null, &pzlob);
     defer c_lib.zlobfree(&pzlob);
@@ -287,9 +287,20 @@ test "ZLOB_DOOFFS - works with ZLOB_APPEND" {
     try testing.expectEqual(0, result2);
     try testing.expect(pzlob.zlo_pathc > first_count);
 
+    const before_literal = pzlob.zlo_pathc;
+    try testing.expectEqual(0, c_lib.zlob("dir1", zlob_flags.ZLOB_DOOFFS | zlob_flags.ZLOB_APPEND | zlob_flags.ZLOB_MARK, null, &pzlob));
+    try testing.expectEqual(before_literal + 1, pzlob.zlo_pathc);
+    try testing.expectEqualStrings("dir1/", std.mem.span(pzlob.zlo_pathv[2 + before_literal]));
+
     // Offset slots still NULL
     try testing.expect(pzlob.zlo_pathv[0] == null);
     try testing.expect(pzlob.zlo_pathv[1] == null);
+}
+
+test "ZLOB_DOOFFS - reject an overflowing result array" {
+    var result: glob.zlob_t = undefined;
+    result.zlo_offs = std.math.maxInt(usize);
+    try testing.expectEqual(zlob_flags.ZLOB_NOSPACE, c_lib.zlob(".", zlob_flags.ZLOB_DOOFFS, null, &result));
 }
 
 // ZLOB_DOOFFS must apply to every result-producing path, not just the ones
@@ -298,7 +309,7 @@ test "ZLOB_DOOFFS - works with ZLOB_APPEND" {
 // regardless of which path filled the struct.
 test "ZLOB_DOOFFS - reserves offset slots for the ZLOB_NOCHECK echo" {
     const allocator = testing.allocator;
-    const pattern = try allocator.dupeZ(u8, "zzz_no_such_file_anywhere_*.nope");
+    const pattern = try allocator.dupeSentinel(u8, "zzz_no_such_file_anywhere_*.nope", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -356,7 +367,7 @@ test "ZLOB_PERIOD - matches hidden files with wildcard" {
     // Define ZLOB_PERIOD
     const ZLOB_PERIOD = zlob_flags.ZLOB_PERIOD;
 
-    const pattern = try allocator.dupeZ(u8, "*");
+    const pattern = try allocator.dupeSentinel(u8, "*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -398,7 +409,7 @@ test "ZLOB_PERIOD - without flag does not match hidden files" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "*");
+    const pattern = try allocator.dupeSentinel(u8, "*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -434,7 +445,7 @@ test "ZLOB_PERIOD - explicit dot still matches" {
     try std.process.setCurrentPath(io, test_dir[0..test_dir_str.len :0]);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, ".*");
+    const pattern = try allocator.dupeSentinel(u8, ".*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -473,7 +484,7 @@ test "ZLOB_TILDE - expands tilde to home directory" {
     f.close(io);
     defer std.Io.Dir.cwd().deleteFile(io, test_file) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "~/.zlob_test_tilde_*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "~/.zlob_test_tilde_*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -506,7 +517,7 @@ test "ZLOB_TILDE - expands ~username to user home" {
     const pattern_str = try std.fmt.allocPrint(allocator, "~{s}/.zlob_test_user_*.txt", .{username});
     defer allocator.free(pattern_str);
 
-    const pattern = try allocator.dupeZ(u8, pattern_str);
+    const pattern = try allocator.dupeSentinel(u8, pattern_str, 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -523,7 +534,7 @@ test "ZLOB_TILDE - expands ~username to user home" {
 test "ZLOB_TILDE - without flag treats tilde as literal" {
     const allocator = testing.allocator;
 
-    const pattern = try allocator.dupeZ(u8, "~/*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "~/*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -542,7 +553,7 @@ test "ZLOB_TILDE - without flag treats tilde as literal" {
 test "ZLOB_TILDE_CHECK - errors on nonexistent username" {
     const allocator = testing.allocator;
 
-    const pattern = try allocator.dupeZ(u8, "~nonexistentuser99999/*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "~nonexistentuser99999/*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -556,7 +567,7 @@ test "ZLOB_TILDE_CHECK - errors on nonexistent username" {
 test "ZLOB_TILDE_CHECK - without flag returns tilde literal on unknown user" {
     const allocator = testing.allocator;
 
-    const pattern = try allocator.dupeZ(u8, "~nonexistentuser99999");
+    const pattern = try allocator.dupeSentinel(u8, "~nonexistentuser99999", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -598,7 +609,7 @@ test "ZLOB_NOMAGIC - returns pattern for literal with no match" {
 
     // Literal pattern (no wildcards) that doesn't exist - should return the
     // pattern itself as a result (BSD NOMAGIC acts like NOCHECK for literals)
-    const pattern = try allocator.dupeZ(u8, "nonexistent.txt");
+    const pattern = try allocator.dupeSentinel(u8, "nonexistent.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -633,7 +644,7 @@ test "ZLOB_NOMAGIC - returns NOMATCH for wildcard pattern with no match" {
 
     // Pattern with wildcards that doesn't match - NOMAGIC does NOT help here,
     // because the pattern has magic characters. Returns NOMATCH.
-    const pattern = try allocator.dupeZ(u8, "*.nonexistent");
+    const pattern = try allocator.dupeSentinel(u8, "*.nonexistent", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -663,7 +674,7 @@ test "ZLOB_NOMAGIC - succeeds normally for wildcard pattern with matches" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Wildcard pattern that matches - normal glob behavior, NOMAGIC irrelevant
-    const pattern = try allocator.dupeZ(u8, "*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -700,7 +711,7 @@ test "ZLOB_MARK and ZLOB_PERIOD together" {
 
     const ZLOB_PERIOD = zlob_flags.ZLOB_PERIOD;
 
-    const pattern = try allocator.dupeZ(u8, "*");
+    const pattern = try allocator.dupeSentinel(u8, "*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -739,7 +750,7 @@ test "ZLOB_TILDE with recursive glob" {
     var f = std.Io.Dir.cwd().createFile(io, test_file, .{}) catch return error.SkipZigTest;
     f.close(io);
 
-    const pattern = try allocator.dupeZ(u8, "~/**/.zlob_test_nested/*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "~/**/.zlob_test_nested/*.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -775,7 +786,7 @@ test "ZLOB_PERIOD - recursive glob should not match hidden files by default" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Test with ** recursive pattern - should NOT match hidden files without ZLOB_PERIOD
-    const pattern = try allocator.dupeZ(u8, "**/*");
+    const pattern = try allocator.dupeSentinel(u8, "**/*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -830,7 +841,7 @@ test "ZLOB_PERIOD - recursive glob matches hidden files with flag" {
     const ZLOB_PERIOD = zlob_flags.ZLOB_PERIOD;
 
     // Test with ** recursive pattern WITH ZLOB_PERIOD - should match hidden files
-    const pattern = try allocator.dupeZ(u8, "**/*");
+    const pattern = try allocator.dupeSentinel(u8, "**/*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -888,7 +899,7 @@ test "ZLOB_PERIOD - explicit dot pattern still matches without flag in recursive
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Pattern explicitly starts with . - should match even without ZLOB_PERIOD
-    const pattern = try allocator.dupeZ(u8, "**/.hidden*");
+    const pattern = try allocator.dupeSentinel(u8, "**/.hidden*", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -928,7 +939,7 @@ test "literal path - file exists" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "file1.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file1.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -957,7 +968,7 @@ test "literal path - directory exists" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "dir1");
+    const pattern = try allocator.dupeSentinel(u8, "dir1", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -985,7 +996,7 @@ test "literal path - ZLOB_ONLYDIR with directory" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "dir1");
+    const pattern = try allocator.dupeSentinel(u8, "dir1", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1013,7 +1024,7 @@ test "literal path - ZLOB_ONLYDIR with file (should fail)" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "file1.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file1.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1039,7 +1050,7 @@ test "literal path - ZLOB_MARK with directory" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "dir1");
+    const pattern = try allocator.dupeSentinel(u8, "dir1", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1069,7 +1080,7 @@ test "literal path - ZLOB_MARK with file (no slash)" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "file1.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file1.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1098,7 +1109,7 @@ test "literal path - ./ prefix normalization" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "./file1.txt");
+    const pattern = try allocator.dupeSentinel(u8, "./file1.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1127,7 +1138,7 @@ test "literal path - ZLOB_NOCHECK returns pattern when not found" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "nonexistent.txt");
+    const pattern = try allocator.dupeSentinel(u8, "nonexistent.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1156,7 +1167,7 @@ test "literal path - not found without ZLOB_NOCHECK" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "nonexistent.txt");
+    const pattern = try allocator.dupeSentinel(u8, "nonexistent.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1182,7 +1193,7 @@ test "literal path - ZLOB_MARK and ZLOB_ONLYDIR together" {
     try std.process.setCurrentPath(io, test_dir_str);
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
-    const pattern = try allocator.dupeZ(u8, "dir1");
+    const pattern = try allocator.dupeSentinel(u8, "dir1", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1243,7 +1254,7 @@ test "ZLOB_ALTDIRFUNC - single directory with wildcard pattern" {
 
     const allocator = testing.allocator;
 
-    const pattern = try allocator.dupeZ(u8, "*.txt");
+    const pattern = try allocator.dupeSentinel(u8, "*.txt", 0);
     defer allocator.free(pattern);
 
     // Initialize zlob_t with ALTDIRFUNC callbacks
@@ -1351,7 +1362,7 @@ test "ZLOB_ALTDIRFUNC - nested directory with wildcard pattern" {
 
     const allocator = testing.allocator;
 
-    const pattern = try allocator.dupeZ(u8, "src/*.zig");
+    const pattern = try allocator.dupeSentinel(u8, "src/*.zig", 0);
     defer allocator.free(pattern);
 
     // Initialize zlob_t with ALTDIRFUNC callbacks
@@ -1385,6 +1396,196 @@ test "ZLOB_ALTDIRFUNC - nested directory with wildcard pattern" {
     try testing.expect(found_util);
 }
 
+test "ZLOB_ALTDIRFUNC - DT_UNKNOWN entries are probed instead of skipped" {
+    // Filesystems without d_type support (XFS ftype=0, FUSE, some NFS/overlay/9p)
+    // report every entry as DT_UNKNOWN (0). A non-final wildcard component must
+    // still recurse into such entries: the child opendir decides, and a file
+    // answering ENOTDIR/NULL is silently a non-match (glibc behaviour).
+    //
+    //     .
+    //     ├── root.txt      (d_type 0, really a file)
+    //     ├── src/          (d_type 0, really a directory)
+    //     │   ├── main.zig  (d_type 0)
+    //     │   └── util.zig  (d_type 0)
+    //     └── test/         (d_type 0, really a directory)
+    //         └── test_main.zig
+    const MockUnknownDir = struct {
+        const Entry = struct {
+            name: [:0]const u8,
+            d_type: u8,
+        };
+
+        const root_entries = [_]Entry{
+            .{ .name = "root.txt", .d_type = 0 },
+            .{ .name = "src", .d_type = 0 },
+            .{ .name = "test", .d_type = 0 },
+        };
+        const src_entries = [_]Entry{
+            .{ .name = "main.zig", .d_type = 0 },
+            .{ .name = "util.zig", .d_type = 0 },
+        };
+        const test_entries = [_]Entry{
+            .{ .name = "test_main.zig", .d_type = 0 },
+        };
+
+        // Per-handle state: the parent directory stays open while a child
+        // reported as DT_UNKNOWN is probed and iterated.
+        const State = struct {
+            entries: []const Entry = &.{},
+            index: usize = 0,
+            dirent: c_lib.zlob_dirent_t = undefined,
+            in_use: bool = false,
+        };
+        var slots: [8]State = @splat(.{});
+        var refused_opens: usize = 0;
+
+        fn opendir(path: [*:0]const u8) callconv(.c) ?*anyopaque {
+            const p = std.mem.sliceTo(path, 0);
+            const entries: []const Entry = if (std.mem.endsWith(u8, p, "/src") or std.mem.eql(u8, p, "src"))
+                &src_entries
+            else if (std.mem.endsWith(u8, p, "/test") or std.mem.eql(u8, p, "test"))
+                &test_entries
+            else if (p.len == 0 or std.mem.eql(u8, p, "."))
+                &root_entries
+            else {
+                // Anything else (root.txt, src/main.zig, ...) is a file.
+                refused_opens += 1;
+                return null;
+            };
+            for (&slots) |*slot| {
+                if (slot.in_use) continue;
+                slot.* = .{ .entries = entries, .index = 0, .in_use = true };
+                return @ptrCast(slot);
+            }
+            return null;
+        }
+
+        fn readdir(handle: ?*anyopaque) callconv(.c) ?*c_lib.zlob_dirent_t {
+            const slot: *State = @ptrCast(@alignCast(handle.?));
+            if (slot.index >= slot.entries.len) return null;
+            slot.dirent.d_name = slot.entries[slot.index].name.ptr;
+            slot.dirent.d_type = slot.entries[slot.index].d_type;
+            slot.index += 1;
+            return &slot.dirent;
+        }
+
+        fn closedir(handle: ?*anyopaque) callconv(.c) void {
+            const slot: *State = @ptrCast(@alignCast(handle.?));
+            slot.in_use = false;
+        }
+    };
+
+    const allocator = testing.allocator;
+
+    // Non-final wildcard: "*" must descend into src and test although they
+    // are reported as DT_UNKNOWN, and must not abort on root.txt.
+    {
+        const pattern = try allocator.dupeSentinel(u8, "*/*.zig", 0);
+        defer allocator.free(pattern);
+
+        var pzlob = glob.zlob_t{
+            .zlo_pathc = 0,
+            .zlo_pathv = null,
+            .zlo_offs = 0,
+            .zlo_pathlen = undefined,
+            .zlo_flags = 0,
+            .zlo_opendir = MockUnknownDir.opendir,
+            .zlo_readdir = @ptrCast(&MockUnknownDir.readdir),
+            .zlo_closedir = MockUnknownDir.closedir,
+        };
+
+        // No ZLOB_ERR here: an ALTDIRFUNC opendir returning NULL carries no
+        // errno, so it cannot be told apart from a real error. The real-fs
+        // path maps ENOTDIR to error.NotDir, which OpenErrorConfig.ignore_not_dir
+        // suppresses; see the "file/*" test below.
+        const result = c_lib.zlob(pattern.ptr, zlob_flags.ZLOB_ALTDIRFUNC, null, &pzlob);
+        defer if (result == 0) c_lib.zlobfree(&pzlob);
+
+        try testing.expectEqual(@as(c_int, 0), result);
+        try testing.expectEqual(@as(usize, 3), pzlob.zlo_pathc);
+        try testing.expect(MockUnknownDir.refused_opens >= 1); // root.txt was probed
+
+        var found_main = false;
+        var found_util = false;
+        var found_test = false;
+        for (0..pzlob.zlo_pathc) |i| {
+            const path = std.mem.sliceTo(pzlob.zlo_pathv[i], 0);
+            if (std.mem.eql(u8, path, "src/main.zig")) found_main = true;
+            if (std.mem.eql(u8, path, "src/util.zig")) found_util = true;
+            if (std.mem.eql(u8, path, "test/test_main.zig")) found_test = true;
+        }
+        try testing.expect(found_main);
+        try testing.expect(found_util);
+        try testing.expect(found_test);
+    }
+
+    // Literal non-final component with a DT_UNKNOWN directory.
+    {
+        const pattern = try allocator.dupeSentinel(u8, "src/*.zig", 0);
+        defer allocator.free(pattern);
+
+        var pzlob = glob.zlob_t{
+            .zlo_pathc = 0,
+            .zlo_pathv = null,
+            .zlo_offs = 0,
+            .zlo_pathlen = undefined,
+            .zlo_flags = 0,
+            .zlo_opendir = MockUnknownDir.opendir,
+            .zlo_readdir = @ptrCast(&MockUnknownDir.readdir),
+            .zlo_closedir = MockUnknownDir.closedir,
+        };
+
+        const result = c_lib.zlob(pattern.ptr, zlob_flags.ZLOB_ALTDIRFUNC, null, &pzlob);
+        defer if (result == 0) c_lib.zlobfree(&pzlob);
+
+        try testing.expectEqual(@as(c_int, 0), result);
+        try testing.expectEqual(@as(usize, 2), pzlob.zlo_pathc);
+    }
+}
+
+test "ZLOB_ERR - wildcard under a regular file is NOMATCH, not an error (glibc ENOTDIR rule)" {
+    // glibc's glob_in_dir ignores ENOTDIR from opendir: glob("f/*", GLOB_ERR)
+    // where f is a file returns GLOB_NOMATCH and never calls errfunc. zlob
+    // relies on the same rule when it probes DT_UNKNOWN entries by opening them.
+    const allocator = testing.allocator;
+    const tmp_dir = "/tmp";
+
+    try createTestFiles(allocator, tmp_dir);
+    defer cleanupTestFiles(allocator, tmp_dir) catch {};
+
+    const Counter = struct {
+        var calls: usize = 0;
+        fn errfunc(_: [*:0]const u8, _: c_int) callconv(.c) c_int {
+            calls += 1;
+            return 0;
+        }
+    };
+    Counter.calls = 0;
+
+    const pattern = try std.fmt.allocPrintSentinel(allocator, "{s}/test_missing_flags/file1.txt/*", .{tmp_dir}, 0);
+    defer allocator.free(pattern);
+
+    var pzlob: glob.zlob_t = undefined;
+    const result = c_lib.zlob(pattern.ptr, zlob_flags.ZLOB_ERR, Counter.errfunc, &pzlob);
+    defer if (result == 0) c_lib.zlobfree(&pzlob);
+
+    try testing.expectEqual(@as(c_int, zlob_flags.ZLOB_NOMATCH), result);
+    try testing.expectEqual(@as(usize, 0), Counter.calls);
+
+    // Directories still expand normally under ZLOB_ERR.
+    const pattern2 = try std.fmt.allocPrintSentinel(allocator, "{s}/test_missing_flags/*/*.txt", .{tmp_dir}, 0);
+    defer allocator.free(pattern2);
+
+    var pzlob2: glob.zlob_t = undefined;
+    const result2 = c_lib.zlob(pattern2.ptr, zlob_flags.ZLOB_ERR, Counter.errfunc, &pzlob2);
+    defer if (result2 == 0) c_lib.zlobfree(&pzlob2);
+
+    try testing.expectEqual(@as(c_int, 0), result2);
+    try testing.expectEqual(@as(usize, 1), pzlob2.zlo_pathc);
+    try testing.expect(std.mem.endsWith(u8, std.mem.sliceTo(pzlob2.zlo_pathv[0], 0), "dir1/file3.txt"));
+    try testing.expectEqual(@as(usize, 0), Counter.calls);
+}
+
 test "ZLOB_MAGCHAR - set when pattern has wildcards" {
     const allocator = testing.allocator;
     const tmp_dir = "/tmp";
@@ -1406,7 +1607,7 @@ test "ZLOB_MAGCHAR - set when pattern has wildcards" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Test with wildcard pattern - ZLOB_MAGCHAR should be set
-    const pattern = try allocator.dupeZ(u8, "*.c");
+    const pattern = try allocator.dupeSentinel(u8, "*.c", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1440,7 +1641,7 @@ test "ZLOB_MAGCHAR - not set when pattern has no wildcards" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Test with literal pattern (no wildcards) - ZLOB_MAGCHAR should NOT be set
-    const pattern = try allocator.dupeZ(u8, "file1.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file1.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1474,7 +1675,7 @@ test "ZLOB_MAGCHAR - set with question mark wildcard" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Test with ? wildcard - ZLOB_MAGCHAR should be set
-    const pattern = try allocator.dupeZ(u8, "file?.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file?.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
@@ -1508,7 +1709,7 @@ test "ZLOB_MAGCHAR - set with brace expansion when ZLOB_BRACE enabled" {
     defer std.process.setCurrentPath(io, old_cwd) catch {};
 
     // Test with brace pattern and ZLOB_BRACE flag - ZLOB_MAGCHAR should be set
-    const pattern = try allocator.dupeZ(u8, "file{1,2}.txt");
+    const pattern = try allocator.dupeSentinel(u8, "file{1,2}.txt", 0);
     defer allocator.free(pattern);
 
     var pzlob: glob.zlob_t = undefined;
