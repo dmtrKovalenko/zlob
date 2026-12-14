@@ -4,7 +4,8 @@
 //! The bindings are committed so that building zlob needs no libclang. They
 //! hold no type whose width depends on the target: `size_t` becomes `usize`,
 //! the fixed-width integers become `i32`/`u64`/..., and layout tests (which
-//! would pin 64-bit sizes) are left out.
+//! would pin 64-bit sizes) are left out. The generator runs once per target
+//! in `TARGETS` and fails when any of them gives different text.
 
 use std::path::Path;
 
@@ -26,6 +27,24 @@ typedef __UINTPTR_TYPE__ uintptr_t;\n";
 const PREAMBLE: &str = "// Generated from include/zlob.h by rust/bindgen. Do not edit:\n\
 // run `make rust-bindings` after changing the header.\n\n";
 
+// The targets the header is checked against: 32-bit and 64-bit, both byte
+// orders, and the Linux, macOS and Windows ABIs. The first one is the reference.
+const TARGETS: &[&str] = &[
+    "x86_64-unknown-linux-gnu",
+    "i686-unknown-linux-gnu",
+    "armv7-unknown-linux-gnueabihf",
+    "aarch64-unknown-linux-gnu",
+    "powerpc64le-unknown-linux-gnu",
+    "s390x-unknown-linux-gnu",
+    "riscv64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+    "x86_64-pc-windows-msvc",
+    "i686-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+];
+
 fn main() {
     let check = std::env::args().any(|a| a == "--check");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -37,17 +56,39 @@ fn main() {
     std::fs::write(stubs.join("stddef.h"), STDDEF_STUB).unwrap();
     std::fs::write(stubs.join("stdint.h"), STDINT_STUB).unwrap();
 
-    let bindings = bindgen::Builder::default()
-        .header(header.to_str().unwrap())
-        .clang_arg("-nostdinc")
-        .clang_arg(format!("-I{}", stubs.display()))
-        .use_core()
-        .generate_comments(false)
-        .layout_tests(false)
-        .default_macro_constant_type(bindgen::MacroTypeVariation::Signed)
-        .generate()
-        .unwrap_or_else(|e| panic!("bindgen failed on {}: {e:?}", header.display()));
+    let generate = |target: &str| {
+        bindgen::Builder::default()
+            .header(header.to_str().unwrap())
+            .clang_arg("-nostdinc")
+            .clang_arg(format!("-I{}", stubs.display()))
+            .clang_arg(format!("--target={target}"))
+            .use_core()
+            .generate_comments(false)
+            .layout_tests(false)
+            .default_macro_constant_type(bindgen::MacroTypeVariation::Signed)
+            .generate()
+            .unwrap_or_else(|e| {
+                panic!("bindgen failed on {} for {target}: {e:?}", header.display())
+            })
+            .to_string()
+    };
+
+    // One ffi.rs serves every target, so every target must give the same text.
+    let bindings = generate(TARGETS[0]);
+    let mut differing = Vec::new();
+    for target in &TARGETS[1..] {
+        if generate(target) != bindings {
+            differing.push(*target);
+        }
+    }
     let _ = std::fs::remove_dir_all(&stubs);
+
+    assert!(
+        differing.is_empty(),
+        "zlob.h gives different bindings for {differing:?} than for {}; \
+         use only types whose Rust spelling is the same on every target",
+        TARGETS[0]
+    );
 
     let text = format!("{PREAMBLE}{bindings}");
     for forbidden in ["c_long", "c_ulong", "c_longlong", "c_ulonglong"] {
