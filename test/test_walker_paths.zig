@@ -120,6 +120,22 @@ test "std_fs backend: deep chain path stays intact" {
     try deepChainCase(.std_fs);
 }
 
+test "getdents64 backend: failed initialization releases all allocations" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const Walker = walker.WalkerType(.getdents64);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const too_long: [4096]u8 = @splat('x');
+    try testing.expectError(error.NameTooLong, Walker.init(testing.allocator, io, &too_long, .{}));
+
+    var tree: Tree = .{ .io = undefined };
+    try tree.init("missing_root");
+    defer tree.deinit();
+    var base = try std.Io.Dir.cwd().openDir(io, tree.root, .{});
+    defer base.close(io);
+    try testing.expectError(error.FileNotFound, Walker.init(testing.allocator, io, "missing", .{ .base_dir = base }));
+    try testing.expectError(error.Aborted, Walker.init(testing.allocator, io, "missing", .{ .base_dir = base, .abort_on_error = true }));
+}
+
 test "getdents64 backend: long sibling paths stay intact" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try deepSiblingsCase(.getdents64);

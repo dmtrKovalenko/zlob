@@ -170,7 +170,7 @@ Behavior is controlled using zlob flags. `ZLOB_RECOMMENDED` makes zlob behave li
 ### Included in ZLOB_RECOMMENDED
 
 - `ZLOB_NOSORT` - do not sort the output results, this is default behavior and it is recommended to use it for better performance
-- `ZLOB_BRACE` - enable support for `{a,b}` patterns
+- `ZLOB_BRACE` - enable support for `{a,b}` patterns. Expansion allows up to 64 steps per branch, 65,536 alternatives and 16 MiB of intermediate pattern bytes. Exceeding a limit reports resource exhaustion.
 - `ZLOB_TILDE` - expand `~` to the home directory
 - `ZLOB_TILDE_CHECK` - checks the user exists when expanding `~user` and returns error if it doesn't
 
@@ -178,7 +178,7 @@ Behavior is controlled using zlob flags. `ZLOB_RECOMMENDED` makes zlob behave li
 
 - `ZLOB_GITIGNORE` - reads the `.gitignore` file in the scanning directory first and uses as a prefilter
 - `ZLOB_PERIOD` - Allows to match hidden files using `*` and `?` patterns, by default these patterns do not match hidden files
-- `ZLOB_EXTGLOB` - enable support for bash extglob patterns like `@(pattern-list)`, `!(pattern-list)`, `?(pattern-list)`, `*(pattern-list)` and `+(pattern-list)`
+- `ZLOB_EXTGLOB` - enable support for bash extglob patterns like `@(pattern-list)`, `!(pattern-list)`, `?(pattern-list)`, `*(pattern-list)` and `+(pattern-list)`. A chain of more than 64 groups fails to match.
 
 - `ZLOB_FOLLOW_SYMLINKS` - follow symlinked directories when recursing with `**` (see [Symlinks and `**`](#symlinks-and-) below)
 - `ZLOB_MATCH_BASENAME` - a pattern with no `/` matches file *names* at any depth, the way `find -name`, gitignore, `rg -g` and minimatch's `matchBase` treat them (see [Basename matching](#basename-matching) below)

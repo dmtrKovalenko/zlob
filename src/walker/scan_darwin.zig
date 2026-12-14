@@ -132,7 +132,7 @@ pub const DirEntries = if (!supported) struct {} else struct {
             self.pos = rec + reclen;
 
             const name_start = rec + DIRENT_NAME_OFF;
-            if (name_start + namlen > self.len) return error.ReadFailed;
+            if (name_start + namlen > self.pos) return error.ReadFailed;
             const name = self.buf[name_start .. name_start + namlen];
             if (name.len == 0) continue;
             if (name[0] == '.' and (name.len == 1 or (name.len == 2 and name[1] == '.'))) continue;
@@ -152,6 +152,13 @@ inline fn readUnaligned(comptime T: type, buf: []const u8, pos: usize) T {
     var v: T = undefined;
     @memcpy(@as([*]u8, @ptrCast(&v))[0..@sizeOf(T)], buf[pos..][0..@sizeOf(T)]);
     return v;
+}
+
+inline fn readField(comptime T: type, record: []const u8, pos: *usize) error{ReadFailed}!T {
+    if (record.len - pos.* < @sizeOf(T)) return error.ReadFailed;
+    const value = readUnaligned(T, record, pos.*);
+    pos.* += @sizeOf(T);
+    return value;
 }
 
 inline fn tsToNs(ts: Timespec) i64 {
@@ -243,13 +250,12 @@ pub const BulkScanner = if (!supported) struct {} else struct {
             self.pos = rec_start + reclen;
             self.remaining -= 1;
 
-            var p = rec_start + 4;
-            const ret = readUnaligned(AttributeSet, self.buf, p);
-            p += @sizeOf(AttributeSet);
+            const record = self.buf[rec_start..self.pos];
+            var p: usize = 4;
+            const ret = try readField(AttributeSet, record, &p);
 
             if (ret.commonattr & ATTR_CMN_ERROR != 0) {
-                const entry_err = readUnaligned(u32, self.buf, p);
-                p += 4;
+                const entry_err = try readField(u32, record, &p);
                 // Entry-level error (eg dataless file fault): skip it.
                 if (entry_err != 0) continue :outer;
             }
@@ -257,87 +263,71 @@ pub const BulkScanner = if (!supported) struct {} else struct {
             var entry = walk.RawEntry{ .name = &.{}, .kind = .unknown, .meta = .{} };
 
             if (ret.commonattr & ATTR_CMN_NAME != 0) {
-                const ref = readUnaligned(AttrRef, self.buf, p);
-                const name_start: usize = if (ref.off >= 0)
-                    p + @as(usize, @intCast(ref.off))
-                else blk: {
-                    const back: usize = @intCast(-ref.off);
-                    if (back > p) return error.ReadFailed;
-                    break :blk p - back;
-                };
-                // ref.len includes the trailing NUL.
-                if (ref.len == 0 or name_start + ref.len > self.buf.len) return error.ReadFailed;
-                entry.name = self.buf[name_start .. name_start + ref.len - 1];
-                p += @sizeOf(AttrRef);
+                const ref_pos = p;
+                const ref = try readField(AttrRef, record, &p);
+                const offset = @as(i64, @intCast(ref_pos)) + ref.off;
+                const name_start = std.math.cast(usize, offset) orelse return error.ReadFailed;
+                if (ref.len == 0 or name_start > record.len or ref.len > record.len - name_start) return error.ReadFailed;
+                const name = record[name_start..][0..ref.len];
+                if (name[name.len - 1] != 0) return error.ReadFailed;
+                entry.name = name[0 .. name.len - 1];
             }
 
             if (ret.commonattr & ATTR_CMN_OBJTYPE != 0) {
-                entry.kind = switch (readUnaligned(u32, self.buf, p)) {
+                entry.kind = switch (try readField(u32, record, &p)) {
                     VREG => .file,
                     VDIR => .directory,
                     VLNK => .sym_link,
                     else => .unknown,
                 };
-                p += 4;
             }
 
             if (ret.commonattr & ATTR_CMN_CRTIME != 0) {
-                entry.meta.btime_ns = tsToNs(readUnaligned(Timespec, self.buf, p));
+                entry.meta.btime_ns = tsToNs(try readField(Timespec, record, &p));
                 entry.meta.valid.btime = true;
-                p += @sizeOf(Timespec);
             }
             if (ret.commonattr & ATTR_CMN_MODTIME != 0) {
-                entry.meta.mtime_ns = tsToNs(readUnaligned(Timespec, self.buf, p));
+                entry.meta.mtime_ns = tsToNs(try readField(Timespec, record, &p));
                 entry.meta.valid.mtime = true;
-                p += @sizeOf(Timespec);
             }
             if (ret.commonattr & ATTR_CMN_CHGTIME != 0) {
-                entry.meta.ctime_ns = tsToNs(readUnaligned(Timespec, self.buf, p));
+                entry.meta.ctime_ns = tsToNs(try readField(Timespec, record, &p));
                 entry.meta.valid.ctime = true;
-                p += @sizeOf(Timespec);
             }
             if (ret.commonattr & ATTR_CMN_ACCTIME != 0) {
-                entry.meta.atime_ns = tsToNs(readUnaligned(Timespec, self.buf, p));
+                entry.meta.atime_ns = tsToNs(try readField(Timespec, record, &p));
                 entry.meta.valid.atime = true;
-                p += @sizeOf(Timespec);
             }
             if (ret.commonattr & ATTR_CMN_OWNERID != 0) {
-                entry.meta.uid = readUnaligned(u32, self.buf, p);
+                entry.meta.uid = try readField(u32, record, &p);
                 entry.meta.valid.uid = true;
-                p += 4;
             }
             if (ret.commonattr & ATTR_CMN_GRPID != 0) {
-                entry.meta.gid = readUnaligned(u32, self.buf, p);
+                entry.meta.gid = try readField(u32, record, &p);
                 entry.meta.valid.gid = true;
-                p += 4;
             }
             if (ret.commonattr & ATTR_CMN_ACCESSMASK != 0) {
-                entry.meta.mode = readUnaligned(u32, self.buf, p) & 0o7777;
+                entry.meta.mode = try readField(u32, record, &p) & 0o7777;
                 entry.meta.valid.mode = true;
-                p += 4;
             }
             if (ret.commonattr & ATTR_CMN_FILEID != 0) {
-                entry.meta.inode = readUnaligned(u64, self.buf, p);
+                entry.meta.inode = try readField(u64, record, &p);
                 entry.meta.valid.inode = true;
-                p += 8;
             }
 
             if (entry.kind == .directory) {
                 if (ret.dirattr & ATTR_DIR_LINKCOUNT != 0) {
-                    entry.meta.nlink = readUnaligned(u32, self.buf, p);
+                    entry.meta.nlink = try readField(u32, record, &p);
                     entry.meta.valid.nlink = true;
-                    p += 4;
                 }
             } else {
                 if (ret.fileattr & ATTR_FILE_LINKCOUNT != 0) {
-                    entry.meta.nlink = readUnaligned(u32, self.buf, p);
+                    entry.meta.nlink = try readField(u32, record, &p);
                     entry.meta.valid.nlink = true;
-                    p += 4;
                 }
                 if (ret.fileattr & ATTR_FILE_DATALENGTH != 0) {
-                    entry.meta.size = readUnaligned(u64, self.buf, p);
+                    entry.meta.size = try readField(u64, record, &p);
                     entry.meta.valid.size = true;
-                    p += 8;
                 }
             }
 

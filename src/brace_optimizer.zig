@@ -20,64 +20,82 @@ pub fn findClosingBrace(pattern: []const u8, start: usize) ?usize {
     return null;
 }
 
+// Bound both the recursion stack and the cartesian product of alternatives.
+// Resource exhaustion uses the same error as an allocator failure.
+const ExpansionBudget = struct {
+    const max_depth = 64;
+    remaining: usize = 65536,
+    bytes: usize = 16 * 1024 * 1024,
+};
+
 pub fn expandBraces(allocator: Allocator, pattern: []const u8) ![][]const u8 {
+    var budget = ExpansionBudget{};
+    return expandWithBudget(allocator, pattern, &budget);
+}
+
+fn expandWithBudget(allocator: Allocator, pattern: []const u8, budget: *ExpansionBudget) ![][]const u8 {
     var results = std.ArrayList([]const u8).empty;
     errdefer {
         for (results.items) |item| allocator.free(item);
         results.deinit(allocator);
     }
-
-    try recursivelyExpandBraces(allocator, pattern, &results);
-
+    try recursivelyExpandBraces(allocator, pattern, &results, budget, 0);
     return results.toOwnedSlice(allocator);
 }
 
-fn recursivelyExpandBraces(allocator: Allocator, pattern: []const u8, results: *std.ArrayList([]const u8)) !void {
-    // Find first unescaped opening brace
-    var brace_start: ?usize = null;
+fn firstBrace(pattern: []const u8) ?struct { open: usize, close: usize } {
     var i: usize = 0;
     while (i < pattern.len) : (i += 1) {
         if (pattern[i] == '\\' and i + 1 < pattern.len) {
-            i += 1; // Skip escaped character
-            continue;
-        }
-        if (pattern[i] == '{') {
-            brace_start = i;
-            break;
+            i += 1;
+        } else if (pattern[i] == '{') {
+            return .{ .open = i, .close = findClosingBrace(pattern, i + 1) orelse return null };
         }
     }
+    return null;
+}
 
-    // No braces found, just copy the pattern
-    if (brace_start == null) {
-        const copy = try allocator.dupe(u8, pattern);
-        try results.append(allocator, copy);
-        return;
-    }
-
-    const brace_open = brace_start.?;
-    const brace_close = findClosingBrace(pattern, brace_open + 1) orelse {
-        // No matching closing brace, treat as literal
-        const copy = try allocator.dupe(u8, pattern);
-        try results.append(allocator, copy);
+fn recursivelyExpandBraces(
+    allocator: Allocator,
+    pattern: []const u8,
+    results: *std.ArrayList([]const u8),
+    budget: *ExpansionBudget,
+    depth: usize,
+) !void {
+    const brace = firstBrace(pattern) orelse {
+        if (budget.remaining == 0) return error.OutOfMemory;
+        budget.remaining -= 1;
+        try results.ensureUnusedCapacity(allocator, 1);
+        results.appendAssumeCapacity(try allocator.dupe(u8, pattern));
         return;
     };
-
-    const prefix = pattern[0..brace_open];
-    const suffix = pattern[brace_close + 1 ..];
-    const brace_content = pattern[brace_open + 1 .. brace_close];
-
-    // Split brace content by commas (respecting nested braces)
-    const alternatives = try splitBraceContent(allocator, brace_content);
-    defer {
-        for (alternatives) |alt| allocator.free(alt);
-        allocator.free(alternatives);
-    }
-
-    // For each alternative, construct new pattern and recursively expand
-    for (alternatives) |alt| {
-        const new_pattern = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, alt, suffix });
-        defer allocator.free(new_pattern);
-        try recursivelyExpandBraces(allocator, new_pattern, results);
+    if (depth == ExpansionBudget.max_depth) return error.OutOfMemory;
+    const prefix = pattern[0..brace.open];
+    const suffix = pattern[brace.close + 1 ..];
+    var start = brace.open + 1;
+    var nested: usize = 0;
+    var i = start;
+    while (i <= brace.close) : (i += 1) {
+        if (i != brace.close) {
+            switch (pattern[i]) {
+                '\\' => {
+                    i += 1;
+                    continue;
+                },
+                '{' => nested += 1,
+                '}' => nested -= 1,
+                else => {},
+            }
+            if (pattern[i] != ',' or nested != 0) continue;
+        }
+        const alt = pattern[start..i];
+        const len = prefix.len + alt.len + suffix.len;
+        if (len > budget.bytes) return error.OutOfMemory;
+        budget.bytes -= len;
+        const next = try mem.concat(allocator, u8, &.{ prefix, alt, suffix });
+        defer allocator.free(next);
+        try recursivelyExpandBraces(allocator, next, results, budget, depth + 1);
+        start = i + 1;
     }
 }
 
@@ -152,6 +170,7 @@ pub const BracedPattern = struct {
             components.deinit(allocator);
         }
 
+        var budget = ExpansionBudget{};
         var has_recursive = false;
 
         // Split by /
@@ -169,7 +188,12 @@ pub const BracedPattern = struct {
                         has_recursive = true;
                     }
 
-                    const alts = expandBracesAsAlternatives(allocator, comp_text) catch null;
+                    try components.ensureUnusedCapacity(allocator, 1);
+                    const alts = if (firstBrace(comp_text) != null) try expandWithBudget(allocator, comp_text, &budget) else null;
+                    errdefer if (alts) |items| {
+                        for (items) |item| allocator.free(item);
+                        allocator.free(items);
+                    };
 
                     // Pre-compute pattern contexts for ALL alternatives (key optimization!)
                     const pattern_contexts_val = if (alts) |alternatives| blk: {
@@ -180,7 +204,7 @@ pub const BracedPattern = struct {
                         break :blk contexts;
                     } else null;
 
-                    try components.append(allocator, .{
+                    components.appendAssumeCapacity(.{
                         .text = comp_text,
                         .alternatives = alts,
                         .pattern_contexts = pattern_contexts_val,
@@ -198,84 +222,6 @@ pub const BracedPattern = struct {
         };
     }
 };
-
-fn splitBraceContent(allocator: Allocator, content: []const u8) ![][]const u8 {
-    var alternatives = std.array_list.AlignedManaged([]const u8, null).init(allocator);
-    errdefer {
-        for (alternatives.items) |alt| allocator.free(alt);
-        alternatives.deinit();
-    }
-
-    var start: usize = 0;
-    var i: usize = 0;
-    var brace_depth: usize = 0;
-
-    while (i < content.len) : (i += 1) {
-        const ch = content[i];
-        if (ch == '\\' and i + 1 < content.len) {
-            i += 1;
-            continue;
-        }
-        if (ch == '{') {
-            brace_depth += 1;
-            continue;
-        }
-        if (ch == '}') {
-            if (brace_depth > 0) brace_depth -= 1;
-            continue;
-        }
-        // Only split on commas at depth 0 (top-level)
-        if (ch == ',' and brace_depth == 0) {
-            const alt = try allocator.dupe(u8, content[start..i]);
-            try alternatives.append(alt);
-            start = i + 1;
-        }
-    }
-
-    const alt = try allocator.dupe(u8, content[start..]);
-    try alternatives.append(alt);
-
-    return try alternatives.toOwnedSlice();
-}
-
-fn expandBracesAsAlternatives(allocator: Allocator, component: []const u8) !?[][]const u8 {
-    const brace_start = mem.indexOf(u8, component, "{") orelse return null;
-    const brace_end_abs = findClosingBrace(component, brace_start + 1) orelse return null;
-
-    const prefix = component[0..brace_start];
-    const brace_content = component[brace_start + 1 .. brace_end_abs];
-    const suffix = component[brace_end_abs + 1 ..];
-
-    const inner_alts = try splitBraceContent(allocator, brace_content);
-    defer {
-        for (inner_alts) |a| allocator.free(a);
-        allocator.free(inner_alts);
-    }
-
-    var alternatives = std.array_list.AlignedManaged([]const u8, null).init(allocator);
-    errdefer {
-        for (alternatives.items) |alt| allocator.free(alt);
-        alternatives.deinit();
-    }
-
-    for (inner_alts) |inner| {
-        const full = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ prefix, inner, suffix });
-        if (mem.indexOf(u8, full, "{") != null) {
-            const expanded = try expandBracesAsAlternatives(allocator, full);
-            allocator.free(full);
-            if (expanded) |exps| {
-                defer allocator.free(exps);
-                for (exps) |exp| {
-                    try alternatives.append(exp);
-                }
-            }
-        } else {
-            try alternatives.append(full);
-        }
-    }
-
-    return try alternatives.toOwnedSlice();
-}
 
 pub const OptimizationResult = union(enum) {
     no_braces,
@@ -296,9 +242,7 @@ pub fn analyzeBracedPattern(allocator: Allocator, pattern: []const u8) !Optimiza
         return .no_braces;
     }
 
-    const parsed = BracedPattern.parse(allocator, pattern) catch {
-        return .fallback;
-    };
+    const parsed = try BracedPattern.parse(allocator, pattern);
 
     return .{ .single_walk = parsed };
 }
@@ -401,4 +345,16 @@ test "analyzePatternForGlob - no braces returns no_braces strategy" {
     defer result.deinit();
 
     try testing.expect(result == .no_braces);
+}
+
+test "brace expansion bounds depth, alternatives and generated bytes" {
+    const allocator = std.testing.allocator;
+    const opens: [65]u8 = @splat('{');
+    const closes: [65]u8 = @splat('}');
+    try std.testing.expectError(error.OutOfMemory, expandBraces(allocator, &(opens ++ closes)));
+    try std.testing.expectError(error.OutOfMemory, BracedPattern.parse(allocator, &(opens ++ closes)));
+    var count = ExpansionBudget{ .remaining = 3 };
+    try std.testing.expectError(error.OutOfMemory, expandWithBudget(allocator, "{a,b}{c,d}", &count));
+    var bytes = ExpansionBudget{ .bytes = 3 };
+    try std.testing.expectError(error.OutOfMemory, expandWithBudget(allocator, "{ab,cd}", &bytes));
 }

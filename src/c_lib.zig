@@ -186,7 +186,7 @@ fn finalizeNoMatch(pattern: []const u8, nocheck: bool, pzlob: *zlob_t) c_int {
     // OWNS_STRINGS result.
     // Reserves no leading slots: the match-paths API does not support
     // ZLOB_DOOFFS, and finalizeSharedSliceResult likewise zeroes zlo_offs.
-    zlob_impl.ResultsList.emitSingle(allocator, pzlob, 0, pattern, false) catch return zlob_flags.ZLOB_NOSPACE;
+    zlob_impl.ResultsList.emitSingle(allocator, pzlob, .{}, pattern, false) catch return zlob_flags.ZLOB_NOSPACE;
     pzlob.zlo_offs = 0;
     return 0;
 }
@@ -215,7 +215,7 @@ pub export fn zlob_match_paths(
     chunkedMatchFromCStr(.slices, &compiled, paths, path_count, 0, zflags, &matches) catch
         return zlob_flags.ZLOB_NOSPACE;
 
-    if (matches.items.len == 0) return finalizeNoMatch(compiled.pattern_storage, zflags.nocheck, pzlob);
+    if (matches.items.len == 0) return finalizeNoMatch(pattern_slice, zflags.nocheck, pzlob);
 
     if (!zflags.nosort) compiled_pattern.sortPathSlices(matches.items);
 
@@ -243,33 +243,7 @@ pub export fn zlob_match_paths_slice(
     };
     defer results.deinit();
 
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+    return finalizeSliceResult(&results, pzlob);
 }
 
 /// Match paths against a glob pattern relative to a base directory (C string version).
@@ -299,7 +273,7 @@ pub export fn zlob_match_paths_at(
     chunkedMatchFromCStr(.slices, &compiled, paths, path_count, path_offset, zflags, &matches) catch
         return zlob_flags.ZLOB_NOSPACE;
 
-    if (matches.items.len == 0) return finalizeNoMatch(compiled.pattern_storage, zflags.nocheck, pzlob);
+    if (matches.items.len == 0) return finalizeNoMatch(pattern_slice, zflags.nocheck, pzlob);
 
     if (!zflags.nosort) compiled_pattern.sortPathSlices(matches.items);
 
@@ -329,33 +303,7 @@ pub export fn zlob_match_paths_at_slice(
     };
     defer results.deinit();
 
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+    return finalizeSliceResult(&results, pzlob);
 }
 
 /// Check if a pattern string contains any glob special characters.
@@ -599,34 +547,13 @@ pub export fn zlob_match_paths_indices_at_slice(
 
 // -------- Compiled-pattern batch APIs ------------------------------------
 
-fn finalizeCompiledSliceResult(results: *zlob_impl.ZlobResults, pzlob: *zlob_t) c_int {
-    const result_len = results.len();
-    if (result_len == 0) {
-        return zlob_flags.ZLOB_NOMATCH;
-    }
-
-    const pathv_buf = allocator.alloc([*c]u8, result_len + 1) catch return zlob_flags.ZLOB_NOSPACE;
-    errdefer allocator.free(pathv_buf);
-
-    const pathlen_buf = allocator.alloc(usize, result_len) catch {
-        allocator.free(pathv_buf);
-        return zlob_flags.ZLOB_NOSPACE;
-    };
-
-    for (0..result_len) |i| {
-        const path = results.get(i);
-        pathv_buf[i] = @ptrCast(@constCast(path.ptr));
-        pathlen_buf[i] = path.len;
-    }
-    pathv_buf[result_len] = null;
-
-    pzlob.zlo_pathc = result_len;
-    pzlob.zlo_pathv = @ptrCast(pathv_buf.ptr);
-    pzlob.zlo_offs = 0;
-    pzlob.zlo_pathlen = pathlen_buf.ptr;
-    pzlob.zlo_flags = zlob_flags.ZLOB_FLAGS_SHARED_STRINGS;
-
-    return 0;
+fn finalizeSliceResult(results: *const zlob_impl.ZlobResults, pzlob: *zlob_t) c_int {
+    const paths = results.source.paths;
+    if (paths.items.len == 0) return zlob_flags.ZLOB_NOMATCH;
+    // Only NOCHECK synthesizes a string. The temporary Zig result frees it
+    // on return, so give the caller an owned copy instead of a dangling view.
+    if (paths.owns_strings) return finalizeNoMatch(paths.items[0], true, pzlob);
+    return finalizeSharedSliceResult(paths.items, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_slice(
@@ -647,7 +574,7 @@ pub export fn zlob_pattern_match_paths_slice(
     };
     defer results.deinit();
 
-    return finalizeCompiledSliceResult(&results, pzlob);
+    return finalizeSliceResult(&results, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_at_slice(
@@ -669,7 +596,7 @@ pub export fn zlob_pattern_match_paths_at_slice(
     };
     defer results.deinit();
 
-    return finalizeCompiledSliceResult(&results, pzlob);
+    return finalizeSliceResult(&results, pzlob);
 }
 
 pub export fn zlob_pattern_match_paths_indices_slice(

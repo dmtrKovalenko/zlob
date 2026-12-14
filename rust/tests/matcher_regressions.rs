@@ -1,4 +1,39 @@
-use zlob::{ZlobFlags, ZlobPattern, zlob_match_paths_indices};
+use zlob::{
+    ZlobFlags, ZlobPattern, zlob_match_paths, zlob_match_paths_at, zlob_match_paths_indices,
+};
+
+#[test]
+fn nocheck_owns_the_original_pattern_across_all_slice_apis() {
+    let paths = ["dir/main.tf"];
+    let flags = ZlobFlags::BRACE | ZlobFlags::NOCHECK;
+    for pattern in ["./x{}", "*.missing", "{}", ""] {
+        let compiled = ZlobPattern::compile(pattern, flags).unwrap();
+        let results = [
+            zlob_match_paths(pattern, &paths, flags),
+            zlob_match_paths_at("dir", pattern, &paths, flags),
+            compiled.match_paths(&paths, flags),
+            compiled.match_paths_at("dir", &paths, flags),
+        ];
+        drop(compiled);
+        for result in results {
+            let matches = result.unwrap().unwrap();
+            assert_eq!(matches.as_strs(), [pattern]);
+        }
+    }
+}
+
+#[test]
+fn empty_brace_expansions_match_only_empty_basenames() {
+    let paths = ["main.tf", "src/main.tf", "", "src/", "src/x", "src/{}"];
+    let flags = ZlobFlags::RECOMMENDED | ZlobFlags::PERIOD | ZlobFlags::MATCH_BASENAME;
+    for pattern in ["{}", "{{}}", "{}{}", "{,}"] {
+        assert_matches(pattern, &paths, flags, &[2, 3]);
+    }
+    assert_matches("{x,}", &paths, flags, &[2, 3, 4]);
+    assert_matches("x{}", &paths, flags, &[4]);
+    assert_matches("{}", &paths, ZlobFlags::MATCH_BASENAME, &[5]);
+    assert_matches("{}", &paths, ZlobFlags::BRACE, &[2]);
+}
 
 #[test]
 fn optimized_bracket_negation_matches_general_fnmatch() {

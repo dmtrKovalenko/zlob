@@ -274,7 +274,8 @@ zlob_pattern_t *zlob_pattern_compile_slice(const zlob_slice_t *pattern, int flag
 void zlob_pattern_free(zlob_pattern_t *p);
 
 /**
- * Test a single path against a compiled pattern (zero allocation).
+ * Test a single path against a compiled pattern. Repeated extglobs with
+ * 1024 or more input bytes remaining can allocate a temporary bitset.
  *
  * @param p          Compiled pattern.
  * @param path       Path to test (does NOT need to be null-terminated).
