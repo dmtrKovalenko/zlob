@@ -1,6 +1,6 @@
 # zlob
 
-Zlob is a very fast glob implementation that is faster than ignore crate and event glibc. It is written in zig with hot paths for everythin and also allows globbing on the file path list in memory and provides a way more flexible API and support for a way larger set of patterns.
+Zlob is a very fast glob implementation that is faster than ignore crate and event glibc. It is written in zig with hot paths for everything and also allows globbing on the file path list in memory and provides a way more flexible API and support for a way larger set of patterns.
 
 ## Requirements
 
