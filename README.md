@@ -8,7 +8,7 @@
 
 ---
 
-zlob is a C library, zig library and a rust crate that makes globbing and file walking fast. Why? Because the available implementations are just either slow or uncomplete. Zlob is a feature-full file walker that supports all the platform specific nuances, gitignore, multicore file walking, 120% of available wildcard syntax and many more:
+zlob is a C library, zig library and a rust crate that makes globbing and file walking fast. Why? Because the available implementations are just either slow or incomplete. Zlob is a feature-full file walker that supports all the platform specific nuances, gitignore, multicore file walking, 120% of available wildcard syntax and many more:
 
 - 100% POSIX and glibc compatible with all the flags and features supported
 - Faster than glibc up to 10x in specific cases and generally 1.2-1.7x faster. See [benchmarks](#Benchmarks)
@@ -384,7 +384,7 @@ The script just sets `REPO=` and runs `cargo bench --bench glob_comparison`. The
 
 ## Naming
 
-This is my favourite part. `zlob` is not just zig zlob but also it means redneck in a various Eastern-European languages but in Polish it means "a manger", which I find very funny.
+This is my favourite part. `zlob` is not just zig zlob but also it means redneck in a various Eastern-European languages but in Polish it means "a manager", which I find very funny.
 
 ## License
 
